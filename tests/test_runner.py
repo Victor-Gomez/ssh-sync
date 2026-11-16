@@ -217,6 +217,47 @@ def test_unknown_server_raises_before_anything_runs(stubs):
     assert stubs["commands"] == []
 
 
+def test_robocopy_job_skipped_when_device_id_mismatches(stubs, monkeypatch):
+    monkeypatch.setattr(
+        runner_module,
+        "check_local_device_access",
+        lambda job: (
+            (False, "Drive 'E:\\' does not match device_id 'A1B2-C3D4'.")
+            if job["name"] == "Ext"
+            else (True, "")
+        ),
+    )
+    jobs = [
+        robocopy("Local"),
+        {**robocopy("Ext", destination="E:/Backup"), "device_id": "A1B2-C3D4"},
+    ]
+    result = SyncRunner(CONFIG, jobs).run()
+
+    assert stubs["commands"] == ["Local"]
+    assert result.job_states[0]["status"] == "OK"
+    assert result.job_states[1]["status"] == "SKIPPED"
+    assert "does not match device_id" in result.job_states[1]["stats"]["last_error"]
+    assert result.unavailable_devices == [
+        ("Ext", "Drive 'E:\\' does not match device_id 'A1B2-C3D4'.")
+    ]
+    assert result.ok
+
+
+def test_robocopy_job_runs_when_device_id_matches(stubs, monkeypatch):
+    monkeypatch.setattr(
+        runner_module,
+        "check_local_device_access",
+        lambda job: (True, ""),
+    )
+    jobs = [{**robocopy("Ext", destination="E:/Backup"), "device_id": "A1B2-C3D4"}]
+    result = SyncRunner(CONFIG, jobs).run()
+
+    assert stubs["commands"] == ["Ext"]
+    assert result.job_states[0]["status"] == "OK"
+    assert result.unavailable_devices == []
+    assert result.ok
+
+
 # -- ordering --------------------------------------------------------------
 
 

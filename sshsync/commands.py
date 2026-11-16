@@ -9,7 +9,12 @@ import time
 from pathlib import Path
 
 from .paths import PROJECT_ROOT
-from .utils import expand_path, normalize_remote_path, require_job_value
+from .utils import (
+    expand_path,
+    normalize_remote_path,
+    parse_device_id,
+    require_job_value,
+)
 
 # Fallback rclone concurrency, used when the tree cannot be profiled (empty or
 # unreadable source) or when no override is supplied.
@@ -164,6 +169,127 @@ def check_server_ssh_access(server, timeout_seconds=4):
         last_error = " ".join(details.split())
 
     return False, f"Server '{server_name}' is not reachable via SSH: {last_error}"
+
+
+def get_volume_ids(root_path):
+    """Return `(serial_hex, guid)` for a Windows volume root like `'E:\\'`.
+
+    `serial_hex` is 8 uppercase hex digits without a hyphen (e.g. `'A1B2C3D4'`),
+    and `guid` is a lowercase UUID string without braces or `\\\\?\\Volume{...}\\`
+    wrappers. Either or both may be `None` if unavailable or on non-Windows hosts.
+    """
+    if os.name != "nt":
+        return None, None
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    serial = wintypes.DWORD(0)
+    ok_info = kernel32.GetVolumeInformationW(
+        ctypes.c_wchar_p(root_path),
+        None,
+        0,
+        ctypes.byref(serial),
+        None,
+        None,
+        None,
+        0,
+    )
+    serial_hex = f"{serial.value:08X}" if ok_info else None
+
+    guid_buf = ctypes.create_unicode_buffer(64)
+    ok_guid = kernel32.GetVolumeNameForVolumeMountPointW(
+        ctypes.c_wchar_p(root_path),
+        guid_buf,
+        len(guid_buf),
+    )
+    parsed_guid = parse_device_id(guid_buf.value) if ok_guid else None
+    guid = parsed_guid[1] if parsed_guid and parsed_guid[0] == "guid" else None
+
+    return serial_hex, guid
+
+
+def iter_mounted_drive_roots():
+    """Yield mounted Windows drive roots like `'C:\\'`, `'G:\\'`."""
+    if os.name != "nt":
+        return []
+    import ctypes
+
+    mask = ctypes.WinDLL("kernel32", use_last_error=True).GetLogicalDrives()
+    return [f"{chr(65 + i)}:\\" for i in range(26) if mask & (1 << i)]
+
+
+def find_drive_for_device_id(device_id):
+    """Return the mounted drive root (e.g. `'G:\\'`) matching `device_id`, or `None`."""
+    parsed = parse_device_id(device_id)
+    if parsed is None:
+        return None
+    kind, expected = parsed
+
+    for root_path in iter_mounted_drive_roots():
+        serial_hex, guid = get_volume_ids(root_path)
+        if kind == "serial" and serial_hex == expected:
+            return root_path
+        if kind == "guid" and guid == expected:
+            return root_path
+    return None
+
+
+def resolve_device_destination(job):
+    """Resolve a robocopy job's destination, retargeting drive letter if mounted."""
+    destination = require_job_value(job, "destination", "robocopy")
+    expanded = expand_path(destination)
+
+    device_id = str(job.get("device_id") or "").strip()
+    if not device_id:
+        return expanded
+
+    matched_root = find_drive_for_device_id(device_id)
+    if not matched_root:
+        return expanded
+
+    drive, tail = os.path.splitdrive(expanded)
+    if not drive or drive.startswith("\\\\"):
+        return expanded
+
+    matched_drive = matched_root.rstrip("\\/")
+    return f"{matched_drive}{tail}"
+
+
+def check_local_device_access(job):
+    """Verify a robocopy job's `device_id` is currently mounted on a local drive.
+
+    Returns `(allowed, reason)`. Jobs without `device_id` always pass.
+    """
+    raw_device_id = job.get("device_id")
+    device_id = str(raw_device_id or "").strip()
+    if not device_id:
+        return True, ""
+
+    job_name = str(job.get("name", "default"))
+    if parse_device_id(device_id) is None:
+        return False, f"Invalid device_id '{device_id}' for job '{job_name}'."
+
+    destination = str(job.get("destination", "")).strip()
+    expanded = os.path.abspath(os.path.expandvars(os.path.expanduser(destination)))
+    drive, _ = os.path.splitdrive(expanded)
+    if not drive or drive.startswith("\\\\"):
+        return (
+            False,
+            f"Destination '{destination}' is not on a local drive letter; "
+            f"cannot verify device_id '{device_id}'.",
+        )
+
+    matched_root = find_drive_for_device_id(device_id)
+    if matched_root is None:
+        return (
+            False,
+            f"No mounted drive matches device_id '{device_id}'.",
+        )
+
+    return True, ""
 
 
 def measure_latency_ms(server, samples=3, timeout_seconds=2.0):
@@ -388,7 +514,7 @@ def build_robocopy_command(job, dry_run=False):
         raise RuntimeError("robocopy was not found on PATH.")
 
     source = expand_path(require_job_value(job, "source", "robocopy"))
-    destination = expand_path(require_job_value(job, "destination", "robocopy"))
+    destination = resolve_device_destination(job)
 
     command = [robocopy_exe, source, destination]
 

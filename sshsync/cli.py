@@ -168,6 +168,9 @@ def _report_result(console, result):
             "Skipped assigned jobs."
         )
 
+    for job_name, reason in getattr(result, "unavailable_devices", []):
+        console.print(f"[yellow][WARN][/yellow] Skipped '{job_name}': {reason}")
+
     for log_path in sorted(result.log_paths):
         console.print(f"[cyan][INFO][/cyan] Failure details written to {log_path}")
 

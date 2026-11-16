@@ -1,9 +1,36 @@
 """Path handling and display formatting helpers."""
 
 import os
+import re
 from pathlib import Path
 
 _BINARY_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+_SERIAL_RE = re.compile(r"^([0-9a-fA-F]{4})-?([0-9a-fA-F]{4})$")
+_GUID_RE = re.compile(
+    r"^(?:\\\\\?\\Volume\{|\{)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}?\\?$"
+)
+
+
+def parse_device_id(value):
+    """Parse a Windows volume serial or volume GUID, returning `(kind, normalized)`.
+
+    Accepts 8-hex-digit volume serials (e.g. `A1B2-C3D4` or `A1B2C3D4`) and
+    volume GUIDs (with or without `{...}` or `\\\\?\\Volume{...}\\`). Returns
+    `None` when `value` matches neither format.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+
+    serial_match = _SERIAL_RE.fullmatch(text)
+    if serial_match:
+        return "serial", f"{serial_match.group(1)}{serial_match.group(2)}".upper()
+
+    guid_match = _GUID_RE.fullmatch(text)
+    if guid_match:
+        return "guid", guid_match.group(1).lower()
+
+    return None
 
 
 def expand_path(path_value):

@@ -163,3 +163,78 @@ def test_selection_preserves_config_order_and_deduplicates(sample_config):
         "robocopy:Docs",
         "rclone:NAS:Docs",
     ]
+
+
+def test_robocopy_device_id_validation(sample_config):
+    from sshsync.config import validate_job
+
+    # Valid serial and GUID pass.
+    validate_job(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "source": "C:/Docs",
+            "destination": "E:/Docs",
+            "device_id": "A1B2-C3D4",
+        },
+        set(),
+    )
+    validate_job(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "source": "C:/Docs",
+            "destination": "E:/Docs",
+            "device_id": "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\",
+        },
+        set(),
+    )
+
+    # Empty string is treated as unset.
+    validate_job(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "source": "C:/Docs",
+            "destination": "E:/Docs",
+            "device_id": "",
+        },
+        set(),
+    )
+
+    with pytest.raises(ConfigError, match="must be a string"):
+        validate_job(
+            {
+                "name": "Ext",
+                "type": "robocopy",
+                "source": "C:/Docs",
+                "destination": "E:/Docs",
+                "device_id": 1234,
+            },
+            set(),
+        )
+
+    with pytest.raises(ConfigError, match="only supported for robocopy"):
+        validate_job(
+            {
+                "name": "Remote",
+                "type": "rclone",
+                "server": "NAS",
+                "source": "C:/Docs",
+                "destination": "/srv/Docs",
+                "device_id": "A1B2-C3D4",
+            },
+            {"NAS"},
+        )
+
+    with pytest.raises(ConfigError, match="invalid 'device_id'"):
+        validate_job(
+            {
+                "name": "Ext",
+                "type": "robocopy",
+                "source": "C:/Docs",
+                "destination": "E:/Docs",
+                "device_id": "bad-id",
+            },
+            set(),
+        )

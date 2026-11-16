@@ -99,3 +99,23 @@ def test_directory_size_sums_nested_files(tmp_path):
 
 def test_directory_size_tolerates_missing_path(tmp_path):
     assert get_directory_size_bytes(tmp_path / "does-not-exist") == 0
+
+
+def test_parse_device_id_accepts_serial_and_guid():
+    from sshsync.utils import parse_device_id
+
+    assert parse_device_id("a1b2-c3d4") == ("serial", "A1B2C3D4")
+    assert parse_device_id("A1B2C3D4") == ("serial", "A1B2C3D4")
+    assert parse_device_id(
+        r"\\?\Volume{12345678-ABCD-1234-ABCD-1234567890AB}\\"[:-1]
+    ) == ("guid", "12345678-abcd-1234-abcd-1234567890ab")
+    assert parse_device_id("{12345678-ABCD-1234-ABCD-1234567890AB}") == (
+        "guid",
+        "12345678-abcd-1234-abcd-1234567890ab",
+    )
+    assert parse_device_id("12345678-abcd-1234-abcd-1234567890ab") == (
+        "guid",
+        "12345678-abcd-1234-abcd-1234567890ab",
+    )
+    assert parse_device_id("not-a-device-id") is None
+    assert parse_device_id("") is None

@@ -5,6 +5,7 @@ import os
 import tempfile
 
 from .paths import CONFIG_PATH
+from .utils import parse_device_id
 
 JOB_TYPES = ("rclone", "robocopy")
 REQUIRED_SERVER_FIELDS = ("host", "user", "ssh_key_path")
@@ -122,6 +123,23 @@ def _validate_job(index, job, server_names):
     for field in ("source", "destination"):
         if not str(job.get(field, "")).strip():
             raise ConfigError(f"sync_jobs[{index}] must have a non-empty '{field}'.")
+
+    device_id = job.get("device_id")
+    if device_id is not None:
+        if not isinstance(device_id, str):
+            raise ConfigError(f"sync_jobs[{index}] field 'device_id' must be a string.")
+        cleaned_device_id = device_id.strip()
+        if cleaned_device_id:
+            if job_type != "robocopy":
+                raise ConfigError(
+                    f"sync_jobs[{index}] field 'device_id' is only supported "
+                    "for robocopy jobs."
+                )
+            if parse_device_id(cleaned_device_id) is None:
+                raise ConfigError(
+                    f"sync_jobs[{index}] has invalid 'device_id': '{cleaned_device_id}'. "
+                    "Expected a volume serial (e.g. A1B2-C3D4) or volume GUID."
+                )
 
     if job_type != "rclone":
         return

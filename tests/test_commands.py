@@ -238,3 +238,86 @@ def test_temp_rclone_config_contains_the_server_details(tmp_path, monkeypatch):
 def test_temp_rclone_config_rejects_incomplete_servers():
     with pytest.raises(RuntimeError, match="missing host, user, or ssh_key_path"):
         create_temp_rclone_config({"name": "NAS", "host": "", "user": "x"})
+
+
+def test_check_local_device_access(monkeypatch):
+    from sshsync import commands
+
+    # Job without device_id always passes.
+    assert commands.check_local_device_access(
+        {"name": "Local", "type": "robocopy", "destination": "E:/Backup"}
+    ) == (True, "")
+
+    # Unmounted / non-matching drives fail cleanly.
+    monkeypatch.setattr(commands, "iter_mounted_drive_roots", lambda: ["C:\\", "D:\\"])
+    monkeypatch.setattr(
+        commands,
+        "get_volume_ids",
+        lambda root: ("11112222", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+    )
+    allowed, reason = commands.check_local_device_access(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "destination": "G:/Fotos",
+            "device_id": "A1B2-C3D4",
+        }
+    )
+    assert not allowed
+    assert "No mounted drive matches" in reason
+
+    # Device mounted on another drive letter (H:\) still matches and retargets.
+    monkeypatch.setattr(
+        commands, "iter_mounted_drive_roots", lambda: ["C:\\", "H:\\"]
+    )
+    monkeypatch.setattr(
+        commands,
+        "get_volume_ids",
+        lambda root: (
+            ("A1B2C3D4", "12345678-1234-1234-1234-1234567890ab")
+            if root == "H:\\"
+            else ("11112222", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        ),
+    )
+
+    assert commands.check_local_device_access(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "destination": "G:/Fotos",
+            "device_id": "a1b2-c3d4",
+        }
+    ) == (True, "")
+
+    assert commands.check_local_device_access(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "destination": "G:/Fotos",
+            "device_id": "{12345678-1234-1234-1234-1234567890AB}",
+        }
+    ) == (True, "")
+
+    assert (
+        commands.resolve_device_destination(
+            {
+                "name": "Ext",
+                "type": "robocopy",
+                "destination": "G:/Fotos",
+                "device_id": "a1b2-c3d4",
+            }
+        )
+        == "H:/Fotos"
+    )
+
+    # UNC destination cannot be verified by local drive letter.
+    allowed, reason = commands.check_local_device_access(
+        {
+            "name": "Unc",
+            "type": "robocopy",
+            "destination": r"\\nas\share\Backup",
+            "device_id": "A1B2-C3D4",
+        }
+    )
+    assert not allowed
+    assert "not on a local drive letter" in reason

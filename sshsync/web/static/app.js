@@ -1598,6 +1598,7 @@ function openJobModal(index) {
   $("#job-destination").value = job.destination ?? "";
   $("#job-mirror").checked = job.robocopy_mirror !== false;
   $("#job-level").value = job.robocopy_level ?? "";
+  $("#job-device-id").value = job.device_id ?? "";
   $("#job-dirnames").value = (job.blacklisted_dirnames || []).join("\n");
   $("#job-filenames").value = (job.blacklisted_filenames || []).join("\n");
   $("#job-enabled").checked = job.enabled !== false;
@@ -1623,6 +1624,8 @@ function readJobModal() {
     if (!$("#job-mirror").checked) job.robocopy_mirror = false;
     const level = $("#job-level").value.trim();
     if (level !== "") job.robocopy_level = Number(level);
+    const deviceId = $("#job-device-id").value.trim();
+    if (deviceId !== "") job.device_id = deviceId;
   }
 
   const dirnames = linesToList($("#job-dirnames").value);

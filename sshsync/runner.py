@@ -14,6 +14,7 @@ from concurrent.futures import wait as wait_for_futures
 
 from .commands import (
     build_job_command,
+    check_local_device_access,
     check_server_ssh_access,
     compute_rclone_concurrency,
     create_temp_rclone_config,
@@ -81,12 +82,21 @@ def initial_job_state(index, job):
 class RunResult:
     """Outcome of a completed run."""
 
-    def __init__(self, job_states, failures, lane_errors, offline_servers, log_paths):
+    def __init__(
+        self,
+        job_states,
+        failures,
+        lane_errors,
+        offline_servers,
+        log_paths,
+        unavailable_devices=None,
+    ):
         self.job_states = job_states
         self.failures = failures
         self.lane_errors = lane_errors
         self.offline_servers = offline_servers
         self.log_paths = log_paths
+        self.unavailable_devices = list(unavailable_devices or [])
 
     @property
     def ok(self):
@@ -114,6 +124,10 @@ class RunResult:
             ],
             "lane_errors": [str(error) for error in self.lane_errors],
             "offline_servers": self.offline_servers,
+            "unavailable_devices": [
+                {"name": name, "reason": reason}
+                for name, reason in self.unavailable_devices
+            ],
             "log_paths": sorted(self.log_paths),
         }
 
@@ -222,10 +236,13 @@ class SyncRunner:
         self.emit("run_started", jobs=self.job_states, dry_run=self.dry_run)
 
         offline_servers = self._check_servers()
-        runnable = self._mark_offline_jobs(offline_servers)
+        unavailable_devices = self._check_local_devices()
+        runnable = self._mark_offline_jobs(offline_servers, unavailable_devices)
 
         if not runnable:
-            return self._finish(offline_servers)
+            return self._finish(
+                offline_servers, unavailable_devices=unavailable_devices
+            )
 
         rclone_configs = self._create_rclone_configs(runnable)
         size_executor, size_futures = self._start_source_sizing()
@@ -267,15 +284,22 @@ class SyncRunner:
             size_executor.shutdown(wait=False, cancel_futures=True)
             self._cleanup_rclone_configs(rclone_configs)
 
-        return self._finish(offline_servers, lane_errors)
+        return self._finish(
+            offline_servers, lane_errors, unavailable_devices=unavailable_devices
+        )
 
-    def _finish(self, offline_servers, lane_errors=None):
+    def _finish(self, offline_servers, lane_errors=None, unavailable_devices=None):
+        device_reasons = [
+            (str(self.jobs[index].get("name", "default")), reason)
+            for index, reason in sorted((unavailable_devices or {}).items())
+        ]
         result = RunResult(
             self.job_states,
             list(self._failures),
             list(lane_errors or []),
             offline_servers,
             set(self._log_paths),
+            unavailable_devices=device_reasons,
         )
         self.emit("run_finished", result=result.to_dict(), elapsed=self.elapsed_text)
         return result
@@ -330,8 +354,28 @@ class SyncRunner:
         latency = measure_latency_ms(server) if reachable else None
         return reachable, reason, latency
 
-    def _mark_offline_jobs(self, offline_servers):
-        """Mark jobs on unreachable servers as skipped; return the runnable ones."""
+    def _check_local_devices(self):
+        """Verify device_id-pinned robocopy jobs against their mounted target drive."""
+        unavailable = {}
+        for index, job in enumerate(self.jobs):
+            if str(job.get("type", "")).lower() != "robocopy":
+                continue
+            if not str(job.get("device_id") or "").strip():
+                continue
+            allowed, reason = check_local_device_access(job)
+            if not allowed:
+                unavailable[index] = reason
+                job_name = str(job.get("name", "default"))
+                self.emit(
+                    "log",
+                    level="warning",
+                    message=f"Job '{job_name}' skipped: {reason}",
+                )
+        return unavailable
+
+    def _mark_offline_jobs(self, offline_servers, unavailable_devices=None):
+        """Mark jobs on unreachable servers or mismatched devices as skipped."""
+        unavailable = unavailable_devices or {}
         runnable = []
         for index, job in enumerate(self.jobs):
             is_offline = (
@@ -342,6 +386,11 @@ class SyncRunner:
                 state = self.job_states[index]
                 state["status"] = STATUS_SKIPPED
                 state["stats"]["last_error"] = offline_servers[str(job.get("server"))]
+                self._emit_job(index)
+            elif index in unavailable:
+                state = self.job_states[index]
+                state["status"] = STATUS_SKIPPED
+                state["stats"]["last_error"] = unavailable[index]
                 self._emit_job(index)
             else:
                 runnable.append(index)
