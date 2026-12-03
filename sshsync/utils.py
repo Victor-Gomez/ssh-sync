@@ -1,5 +1,6 @@
 """Path handling and display formatting helpers."""
 
+import fnmatch
 import os
 import re
 from pathlib import Path
@@ -114,7 +115,24 @@ def parse_elapsed_seconds(elapsed_value):
     return total
 
 
-def profile_directory(path_value, file_cap=None):
+def _matches_any(name, patterns):
+    """Check whether `name` matches any literal or glob pattern."""
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            if fnmatch.fnmatchcase(name, pattern):
+                return True
+        elif name == pattern:
+            return True
+    return False
+
+
+def profile_directory(
+    path_value,
+    file_cap=None,
+    exclude_dirnames=None,
+    exclude_filenames=None,
+    cancel_event=None,
+):
     """Walk a directory tree once, returning `(file_count, total_bytes)`.
 
     Symlinks are skipped and unreadable entries ignored, exactly as
@@ -125,6 +143,14 @@ def profile_directory(path_value, file_cap=None):
     Past the cap the tree is already firmly "many small files", so the tuning it
     feeds is saturated and walking the rest only burns time.
     """
+    case_insensitive = os.name == "nt"
+    dir_patterns = [
+        d.lower() if case_insensitive else d for d in (exclude_dirnames or ()) if d
+    ]
+    file_patterns = [
+        f.lower() if case_insensitive else f for f in (exclude_filenames or ()) if f
+    ]
+
     file_count = 0
     total_size = 0
     # Keep the stack as plain strings: os.scandir accepts them directly and this
@@ -132,17 +158,26 @@ def profile_directory(path_value, file_cap=None):
     stack = [os.fspath(path_value)]
 
     while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            return file_count, total_size
         current = stack.pop()
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return file_count, total_size
                     try:
                         if entry.is_symlink():
                             continue
+                        name = entry.name.lower() if case_insensitive else entry.name
                         if entry.is_file(follow_symlinks=False):
+                            if file_patterns and _matches_any(name, file_patterns):
+                                continue
                             file_count += 1
                             total_size += entry.stat(follow_symlinks=False).st_size
                         elif entry.is_dir(follow_symlinks=False):
+                            if dir_patterns and _matches_any(name, dir_patterns):
+                                continue
                             stack.append(entry.path)
                     except OSError:
                         continue
@@ -174,3 +209,25 @@ def is_failed_exit_code(job_type, exit_code):
     if job_type == "robocopy":
         return exit_code >= 8
     return exit_code != 0
+
+
+def read_tail_lines(path, line_count, chunk_bytes=65536):
+    """Return roughly the last `line_count` lines of a file, newest last.
+
+    Reads backwards in chunks so the cost stays flat as the file grows.
+    """
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        buffer = b""
+        while position > 0 and buffer.count(b"\n") <= line_count:
+            step = min(chunk_bytes, position)
+            position -= step
+            handle.seek(position)
+            buffer = handle.read(step) + buffer
+
+    lines = buffer.splitlines()
+    # Anything but a read that reached the start begins mid-line.
+    if position > 0:
+        lines = lines[1:]
+    return [line.decode("utf-8", errors="replace") for line in lines]

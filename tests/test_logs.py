@@ -87,3 +87,22 @@ def test_failure_log_records_error_lines_ahead_of_the_tail(isolated_log_dir):
     assert "Couldn't delete: permission denied" in content
     # The error section must come before the progress tail.
     assert content.index("Couldn't delete") < content.index("Transferred:")
+
+
+def test_prune_old_logs_removes_expired_and_keeps_recent(isolated_log_dir):
+    from datetime import datetime, timedelta
+
+    from sshsync.logs import DATE_FORMAT, prune_old_logs
+
+    isolated_log_dir.mkdir(parents=True, exist_ok=True)
+    today = datetime.now().date()
+    old_day = (today - timedelta(days=90)).strftime(DATE_FORMAT)
+    recent_day = (today - timedelta(days=10)).strftime(DATE_FORMAT)
+    today_day = today.strftime(DATE_FORMAT)
+
+    for day in (old_day, recent_day, today_day):
+        (isolated_log_dir / f"sync-{day}.log").write_text("entry\n", encoding="utf-8")
+
+    removed = prune_old_logs(retention_days=60)
+    assert removed == 1
+    assert available_log_dates() == sorted([today_day, recent_day], reverse=True)

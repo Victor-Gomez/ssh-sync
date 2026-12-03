@@ -7,7 +7,7 @@ to a dated log file.
 
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .paths import LOG_DIR
 
@@ -22,6 +22,7 @@ LOG_ERROR_LINES = 200
 
 LOG_NAME_PREFIX = "sync-"
 LOG_NAME_SUFFIX = ".log"
+LOG_RETENTION_DAYS = 60
 
 # Dates arrive from the browser as a query parameter, so they are matched
 # strictly rather than pasted into a path: nothing with a separator in it can
@@ -30,6 +31,7 @@ DATE_FORMAT = "%Y-%m-%d"
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 _WRITE_LOCK = threading.Lock()
+_LAST_PRUNE_DAY = None
 
 _SEPARATOR = "=" * 78
 
@@ -75,6 +77,24 @@ def available_log_dates():
     return sorted((date for date in dates if _DATE_PATTERN.match(date)), reverse=True)
 
 
+def prune_old_logs(retention_days=LOG_RETENTION_DAYS):
+    """Remove dated failure logs strictly older than `retention_days`."""
+    cutoff = datetime.now().date() - timedelta(days=retention_days)
+    removed = 0
+    for date_text in available_log_dates():
+        try:
+            log_date = datetime.strptime(date_text, DATE_FORMAT).date()
+        except ValueError:
+            continue
+        if log_date < cutoff:
+            try:
+                log_path_for_date(date_text).unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def write_failure_log(
     job_name, server, command, exit_code, stats, tail_lines, error_lines=None
 ):
@@ -88,6 +108,11 @@ def write_failure_log(
     error_lines = error_lines or []
     try:
         with _WRITE_LOCK:
+            global _LAST_PRUNE_DAY
+            today = today_text()
+            if today != _LAST_PRUNE_DAY:
+                prune_old_logs()
+                _LAST_PRUNE_DAY = today
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             path = log_path_for_today()
             with path.open("a", encoding="utf-8") as handle:

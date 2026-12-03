@@ -9,14 +9,24 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Body,
+    FastAPI,
+    Header,
+    HTTPException,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
-from ..commands import build_job_command, check_server_ssh_access
+from ..commands import build_job_command, check_server_ssh_access, server_transport
 from ..config import (
+    ConfigConflictError,
     ConfigError,
+    config_version,
     is_enabled,
     job_selector,
     known_server_names,
@@ -31,9 +41,20 @@ from ..logs import (
     log_path_for_today,
     today_text,
 )
-from ..paths import CONFIG_PATH
+from ..paths import CONFIG_PATH, get_config_path
 from ..stats import load_entries, summarize
+from ..utils import read_tail_lines
 from .manager import RunManager
+
+_DEFAULT_CONFIG_PATH = CONFIG_PATH
+
+
+def _effective_config_path() -> Path:
+    """Return the active config path, honoring test monkeypatches on CONFIG_PATH."""
+    if CONFIG_PATH != _DEFAULT_CONFIG_PATH:
+        return CONFIG_PATH
+    return get_config_path()
+
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -62,6 +83,7 @@ def _job_summary(job, index):
         "selector": job_selector(job),
         "blacklisted_dirnames": list(job.get("blacklisted_dirnames") or []),
         "blacklisted_filenames": list(job.get("blacklisted_filenames") or []),
+        "device_id": str(job.get("device_id") or ""),
     }
 
 
@@ -73,7 +95,51 @@ def create_app():
     async def lifespan(_app):
         # Subscriber queues belong to the serving loop, so capture it on startup.
         manager.bind_loop(asyncio.get_running_loop())
-        yield
+
+        async def _probe_loop():
+            while True:
+                await asyncio.sleep(60)
+                if not manager.has_subscribers or manager.is_running:
+                    continue
+                try:
+                    config = load_config(_effective_config_path())
+                except ConfigError:
+                    continue
+                try:
+                    results = await asyncio.to_thread(
+                        manager.probe_service.probe_servers,
+                        config["servers"],
+                        probe_fn=lambda s: check_server_ssh_access(s),
+                    )
+                    devices = await asyncio.to_thread(
+                        manager.probe_service.check_devices,
+                        config["sync_jobs"],
+                    )
+                    manager._publish(
+                        {
+                            "type": "server_status_updated",
+                            "servers": results,
+                            "devices": devices,
+                        }
+                    )
+                except Exception:
+                    pass
+
+        probe_task = asyncio.create_task(_probe_loop())
+        try:
+            yield
+        finally:
+            probe_task.cancel()
+            try:
+                await probe_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                if manager.is_running:
+                    manager.cancel()
+                    manager.wait(timeout=15)
+            except Exception:
+                pass
 
     app = FastAPI(title="SSH-Sync", version=__version__, lifespan=lifespan)
     app.state.manager = manager
@@ -81,14 +147,18 @@ def create_app():
     # -- config ------------------------------------------------------------
 
     @app.get("/api/config")
-    def get_config():
+    def get_config(response: Response):
         """Return the raw config plus derived per-job summaries."""
+        config_path = _effective_config_path()
         try:
-            config = load_config()
+            config = load_config(config_path)
         except ConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        version = config_version(config_path)
+        response.headers["ETag"] = version
         return {
-            "path": str(CONFIG_PATH),
+            "path": str(config_path),
+            "version": version,
             "config": config,
             "jobs": [
                 _job_summary(job, index) for index, job in enumerate(config["sync_jobs"])
@@ -97,15 +167,26 @@ def create_app():
         }
 
     @app.put("/api/config")
-    def put_config(config=Body(...)):
+    def put_config(
+        response: Response,
+        config=Body(...),
+        if_match: str | None = Header(default=None),
+        x_config_version: str | None = Header(default=None),
+    ):
         """Validate and persist a replacement config."""
+        expected = if_match if if_match is not None else x_config_version
+        if expected is not None:
+            expected = expected.strip().strip('"')
+        config_path = _effective_config_path()
         try:
-            save_config(config)
+            save_config(config, path=config_path, expected_version=expected)
+        except ConfigConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return get_config()
+        return get_config(response)
 
     @app.post("/api/config/validate")
     def validate(config=Body(...)):
@@ -146,11 +227,20 @@ def create_app():
             if job is None:
                 raise HTTPException(status_code=404, detail=f"Unknown job '{selector}'.")
 
+        servers_by_name = {s.get("name"): s for s in config.get("servers", [])}
+        server = servers_by_name.get(job.get("server"))
+        transport = (
+            server_transport(server, job)
+            if str(job.get("type", "")).lower() == "rclone"
+            else "sftp"
+        )
+
         try:
             command, mode = build_job_command(
                 job,
                 rclone_config_path="<generated at run time>",
                 dry_run=bool(payload.get("dry_run", False)),
+                transport=transport,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -176,18 +266,20 @@ def create_app():
                     status_code=404, detail="No configured server matched that name."
                 )
 
-        results = []
-        for server in servers:
-            reachable, reason = check_server_ssh_access(server)
-            results.append(
-                {
-                    "name": server.get("name"),
-                    "host": server.get("host"),
-                    "online": reachable,
-                    "reason": reason,
-                }
-            )
-        return {"servers": results}
+        results = manager.probe_service.probe_servers(
+            servers,
+            force=True,
+            probe_fn=lambda s: check_server_ssh_access(s),
+        )
+        devices = manager.probe_service.check_devices(config["sync_jobs"])
+        manager._publish(
+            {
+                "type": "server_status_updated",
+                "servers": results,
+                "devices": devices,
+            }
+        )
+        return {"servers": results, "devices": devices}
 
     # -- runs --------------------------------------------------------------
 
@@ -270,7 +362,7 @@ def create_app():
         if not path.is_file():
             return {"path": str(path), "date": day, "exists": False, "lines": []}
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = read_tail_lines(path, LOG_TAIL_LIMIT)[-LOG_TAIL_LIMIT:]
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {

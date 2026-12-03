@@ -11,8 +11,14 @@ from pathlib import Path
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
 
+
+def get_config_path() -> Path:
+    """Resolve the active config.json path from SSH_SYNC_CONFIG or the project root."""
+    return Path(os.environ.get("SSH_SYNC_CONFIG") or PROJECT_ROOT / "config.json")
+
+
 # Overridable so tests (and side-by-side setups) can point at another config.
-CONFIG_PATH = Path(os.environ.get("SSH_SYNC_CONFIG") or PROJECT_ROOT / "config.json")
+CONFIG_PATH = get_config_path()
 EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
 
 STATS_PATH = PROJECT_ROOT / "sync-stats.jsonl"
@@ -33,3 +39,4 @@ def _default_log_dir():
 
 
 LOG_DIR = _default_log_dir()
+RUN_LOCK_PATH = LOG_DIR.parent / "sync.lock"

@@ -1,31 +1,30 @@
 """Persistent run history, stored as an append-only JSONL log."""
 
-import copy
 import json
-import os
 import threading
 from datetime import datetime, timezone
 
 from .paths import LEGACY_STATS_PATH, STATS_PATH
-from .utils import format_elapsed, parse_elapsed_seconds
+from .utils import format_elapsed, parse_elapsed_seconds, read_tail_lines
 
 # Appends run from job lanes in parallel, so serialize writes to the log.
 _WRITE_LOCK = threading.Lock()
 
 # summarize() has to read the whole history, and the dashboard asks for it on
-# every visit. Keyed on the log's identity, size and mtime, so any append --
-# from this process or another -- misses the cache and forces a fresh pass.
-_SUMMARY_CACHE = {"key": None, "value": None}
+# every visit. Cache the folded buckets along with the file identity, prefix,
+# and byte offset so appends only parse and fold the newly added bytes.
+_PREFIX_BYTES = 128
+_SUMMARY_CACHE = {
+    "path": None,
+    "ino": None,
+    "offset": 0,
+    "mtime_ns": None,
+    "prefix": b"",
+    "totals": None,
+    "jobs": {},
+    "servers": {},
+}
 _SUMMARY_LOCK = threading.Lock()
-
-
-def _history_fingerprint():
-    """Identify the current state of the log file, or None if unreadable."""
-    try:
-        info = STATS_PATH.stat()
-    except OSError:
-        return None
-    return (str(STATS_PATH), info.st_size, info.st_mtime_ns)
 
 
 # Bytes pulled per backwards step when reading the tail of the log. One step
@@ -81,30 +80,6 @@ def _migrate_legacy_store():
     )
 
 
-def _read_tail_lines(path, line_count):
-    """Return roughly the last `line_count` lines of a file, newest last.
-
-    Read backwards in chunks so the cost stays flat as the history grows: the
-    dashboard asks for a couple of hundred runs out of a log that is now
-    thousands long, and parsing all of it on every request is pure waste.
-    """
-    with path.open("rb") as handle:
-        handle.seek(0, os.SEEK_END)
-        position = handle.tell()
-        buffer = b""
-        while position > 0 and buffer.count(b"\n") <= line_count:
-            step = min(TAIL_CHUNK_BYTES, position)
-            position -= step
-            handle.seek(position)
-            buffer = handle.read(step) + buffer
-
-    lines = buffer.split(b"\n")
-    # Anything but a read that reached the start begins mid-line.
-    if position > 0:
-        lines = lines[1:]
-    return [line.decode("utf-8", errors="replace") for line in lines]
-
-
 def _parse_entries(lines):
     """Turn raw log lines into entry dicts, skipping ones that do not parse.
 
@@ -141,7 +116,9 @@ def load_entries(limit=None):
 
     try:
         if tailing:
-            lines = _read_tail_lines(STATS_PATH, limit + TAIL_MARGIN_LINES)
+            lines = read_tail_lines(
+                STATS_PATH, limit + TAIL_MARGIN_LINES, chunk_bytes=TAIL_CHUNK_BYTES
+            )
         else:
             with STATS_PATH.open(encoding="utf-8") as handle:
                 lines = handle.readlines()
@@ -195,7 +172,14 @@ def append_job_stats(job, stats, status, exit_code, source_bytes=0, dry_run=Fals
 
 def _new_aggregate(**extra):
     aggregate = dict.fromkeys(_AGGREGATE_FIELDS, 0)
-    aggregate.update(runs=0, failures=0, elapsed_seconds=0, last_ended_at="")
+    aggregate.update(
+        runs=0,
+        failures=0,
+        elapsed_seconds=0,
+        last_ended_at="",
+        last_source_bytes=0,
+        last_checks_total=0,
+    )
     aggregate.update(extra)
     return aggregate
 
@@ -219,31 +203,152 @@ def _accumulate(target, entry):
 
     if str(entry.get("status", "")).upper() != "OK":
         target["failures"] += 1
+    else:
+        target["last_source_bytes"] = int(entry.get("source_bytes", 0))
+        target["last_checks_total"] = int(stats.get("checks_total", 0))
 
     return target
+
+
+def _fold_entry(totals, jobs, servers, entry):
+    """Fold one parsed entry into totals, jobs, and servers (skipping dry runs)."""
+    if bool(entry.get("dry_run", False)):
+        return
+
+    _accumulate(totals, entry)
+
+    job_key = (
+        str(entry.get("name", "")),
+        str(entry.get("type", "")),
+        str(entry.get("server", "")),
+    )
+    if job_key not in jobs:
+        jobs[job_key] = _new_aggregate(
+            name=job_key[0], type=job_key[1], server=job_key[2]
+        )
+    _accumulate(jobs[job_key], entry)
+
+    server_key = str(entry.get("server", "")) or "unknown"
+    if server_key not in servers:
+        servers[server_key] = _new_aggregate(server=server_key)
+    _accumulate(servers[server_key], entry)
+
+
+def _format_summary(totals, jobs, servers):
+    """Build a detached summary response dict from folded aggregate buckets."""
+    return {
+        "totals": dict(totals),
+        "jobs": [
+            dict(jobs[key]) for key in sorted(jobs, key=lambda k: (k[1], k[2], k[0]))
+        ],
+        "servers": [dict(servers[key]) for key in sorted(servers)],
+        "stats_path": str(STATS_PATH),
+    }
+
+
+def _parse_entry_line(raw_line):
+    line = raw_line.strip()
+    if not line:
+        return None
+    try:
+        item = json.loads(line)
+    except ValueError:
+        return None
+    return item if isinstance(item, dict) else None
 
 
 def summarize(entries=None):
     """Roll the history up into overall, per-job and per-server totals.
 
-    A single pass feeds all three views, so the cost stays linear in history
-    size even as the log grows to thousands of runs.
+    Uses incremental byte-offset folding when reading from `STATS_PATH`, so
+    appending new entries only parses and folds the newly added lines.
     """
     if entries is not None:
         return _summarize_entries(entries)
 
-    fingerprint = _history_fingerprint()
+    _migrate_legacy_store()
+    try:
+        st = STATS_PATH.stat()
+    except OSError:
+        return _summarize_entries([])
+
+    if st.st_size == 0:
+        return _summarize_entries([])
+
+    path_str = str(STATS_PATH)
     with _SUMMARY_LOCK:
-        if fingerprint is not None and _SUMMARY_CACHE["key"] == fingerprint:
-            return copy.deepcopy(_SUMMARY_CACHE["value"])
+        cache = _SUMMARY_CACHE
+        if (
+            cache["totals"] is not None
+            and cache["path"] == path_str
+            and cache["ino"] == st.st_ino
+        ):
+            if cache["offset"] == st.st_size and cache["mtime_ns"] == st.st_mtime_ns:
+                return _format_summary(cache["totals"], cache["jobs"], cache["servers"])
 
-    summary = _summarize_entries(load_entries())
+            if st.st_size > cache["offset"]:
+                try:
+                    with STATS_PATH.open("rb") as handle:
+                        prefix_len = len(cache["prefix"])
+                        prefix = handle.read(prefix_len) if prefix_len else b""
+                        if prefix == cache["prefix"]:
+                            handle.seek(cache["offset"])
+                            new_bytes = handle.read()
+                            last_nl = new_bytes.rfind(b"\n")
+                            if last_nl != -1:
+                                complete = new_bytes[: last_nl + 1]
+                                for raw_line in complete.decode(
+                                    "utf-8", errors="replace"
+                                ).splitlines():
+                                    entry = _parse_entry_line(raw_line)
+                                    if entry is not None:
+                                        _fold_entry(
+                                            cache["totals"],
+                                            cache["jobs"],
+                                            cache["servers"],
+                                            entry,
+                                        )
+                                cache["offset"] += last_nl + 1
+                            cache["mtime_ns"] = st.st_mtime_ns
+                            return _format_summary(
+                                cache["totals"], cache["jobs"], cache["servers"]
+                            )
+                except OSError:
+                    pass
 
-    if fingerprint is not None and fingerprint == _history_fingerprint():
-        with _SUMMARY_LOCK:
-            _SUMMARY_CACHE["key"] = fingerprint
-            _SUMMARY_CACHE["value"] = copy.deepcopy(summary)
-    return summary
+        # Cold start, file shrank, or file was rewritten: stream line-by-line.
+        totals = _new_aggregate()
+        jobs = {}
+        servers = {}
+        offset = 0
+        prefix = b""
+        try:
+            with STATS_PATH.open("rb") as handle:
+                prefix = handle.read(_PREFIX_BYTES)
+                handle.seek(0)
+                for raw_bytes in handle:
+                    if not raw_bytes.endswith(b"\n"):
+                        break
+                    offset += len(raw_bytes)
+                    entry = _parse_entry_line(raw_bytes.decode("utf-8", errors="replace"))
+                    if entry is not None:
+                        _fold_entry(totals, jobs, servers, entry)
+        except OSError:
+            return _summarize_entries([])
+
+        _SUMMARY_CACHE.update(
+            {
+                "path": path_str,
+                "ino": st.st_ino,
+                "offset": offset,
+                "mtime_ns": st.st_mtime_ns,
+                "prefix": prefix,
+                "totals": totals,
+                "jobs": jobs,
+                "servers": servers,
+            }
+        )
+        return _format_summary(totals, jobs, servers)
 
 
 def _summarize_entries(entries):
@@ -253,30 +358,9 @@ def _summarize_entries(entries):
     servers = {}
 
     for entry in entries:
-        _accumulate(totals, entry)
+        _fold_entry(totals, jobs, servers, entry)
 
-        job_key = (
-            str(entry.get("name", "")),
-            str(entry.get("type", "")),
-            str(entry.get("server", "")),
-        )
-        if job_key not in jobs:
-            jobs[job_key] = _new_aggregate(
-                name=job_key[0], type=job_key[1], server=job_key[2]
-            )
-        _accumulate(jobs[job_key], entry)
-
-        server_key = str(entry.get("server", "")) or "unknown"
-        if server_key not in servers:
-            servers[server_key] = _new_aggregate(server=server_key)
-        _accumulate(servers[server_key], entry)
-
-    return {
-        "totals": totals,
-        "jobs": [jobs[key] for key in sorted(jobs, key=lambda k: (k[1], k[2], k[0]))],
-        "servers": [servers[key] for key in sorted(servers)],
-        "stats_path": str(STATS_PATH),
-    }
+    return _format_summary(totals, jobs, servers)
 
 
 def format_ended_at(ended_at_value):

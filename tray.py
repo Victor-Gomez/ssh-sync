@@ -25,7 +25,7 @@ import webbrowser
 # sys.stdout.isatty() while configuring logging and would crash on startup,
 # so give both streams a real sink before anything touches them.
 if sys.stdout is None or sys.stderr is None:
-    _null = open(os.devnull, "w")
+    _null = open(os.devnull, "w")  # noqa: SIM115
     sys.stdout = sys.stdout or _null
     sys.stderr = sys.stderr or _null
 
@@ -41,10 +41,6 @@ def _copy_to_clipboard(text):
     copied URL stays available after the tray is closed. On any other platform
     (or if clip is missing) this is a no-op rather than an error.
     """
-    # Imported lazily: importing anything under `sshsync` pulls in
-    # `sshsync.paths`, which resolves the config path from the environment at
-    # import time. main() must set SSH_SYNC_CONFIG first, so keep sshsync out of
-    # this module's top-level imports.
     from sshsync.commands import no_window_flags
 
     try:
@@ -57,6 +53,7 @@ def _copy_to_clipboard(text):
         )
     except (OSError, subprocess.SubprocessError):
         pass
+
 
 try:
     import pystray
@@ -101,61 +98,89 @@ def main(argv=None):
 
     url = f"http://{args.host}:{args.port}"
 
-    # Build the app instance here (rather than passing uvicorn the factory
-    # string) so the tray holds a reference to its RunManager and can cancel an
-    # in-progress run before shutting down. Import is deferred until after the
-    # config-path environment is set above, since sshsync resolves it on import.
+    from sshsync.locks import RunLock
+    from sshsync.paths import LOG_DIR
     from sshsync.web.app import create_app
 
-    app = create_app()
-    manager = app.state.manager
-
-    config = uvicorn.Config(
-        app,
-        host=args.host,
-        port=args.port,
-        log_level="warning",
-    )
-    server = uvicorn.Server(config)
-    # Install signal handlers only on the main thread; here we run in a worker.
-    server.install_signal_handlers = lambda: None
-
-    server_thread = threading.Thread(target=server.run, daemon=True)
-    server_thread.start()
-
-    def on_open(icon, item):
+    tray_lock_path = LOG_DIR.parent / f"tray-{args.port}.lock"
+    try:
+        tray_lock = RunLock(
+            tray_lock_path,
+            message=f"SSH-Sync tray is already running on port {args.port}.",
+        ).acquire()
+    except RuntimeError:
         webbrowser.open(url)
+        return 0
 
-    def on_copy_url(icon, item):
-        _copy_to_clipboard(url)
+    try:
+        # Build the app instance here (rather than passing uvicorn the factory
+        # string) so the tray holds a reference to its RunManager and can cancel an
+        # in-progress run before shutting down.
+        app = create_app()
+        manager = app.state.manager
 
-    def on_close(icon, item):
-        # Stop any active run cleanly before tearing the process down. cancel()
-        # terminates the backend subprocesses and lets the run thread mark jobs
-        # CANCELLED and finalize stats/logs; without this the daemon run thread
-        # would be killed mid-copy when the process exits, orphaning rclone.
-        try:
-            if manager.is_running:
-                manager.cancel()
-                manager.wait(timeout=30)
-        except Exception:
-            pass
-        server.should_exit = True
-        server_thread.join(timeout=10)
-        icon.stop()
+        config = uvicorn.Config(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+        )
+        server = uvicorn.Server(config)
+        # Install signal handlers only on the main thread; here we run in a worker.
+        server.install_signal_handlers = lambda: None
 
-    icon = pystray.Icon(
-        "ssh-sync",
-        icon=_icon_image(),
-        title=f"SSH-Sync ({url})",
-        menu=pystray.Menu(
-            pystray.MenuItem("Open UI", on_open, default=True),
-            pystray.MenuItem("Copy URL", on_copy_url),
-            pystray.MenuItem("Close", on_close),
-        ),
-    )
-    icon.run()
-    return 0
+        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread.start()
+
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while not getattr(server, "started", False):
+            if not server_thread.is_alive():
+                print(
+                    f"[ERROR] Failed to start SSH-Sync server on {url}.",
+                    file=sys.stderr,
+                )
+                return 1
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+
+        def on_open(icon, item):
+            webbrowser.open(url)
+
+        def on_copy_url(icon, item):
+            _copy_to_clipboard(url)
+
+        def on_close(icon, item):
+            # Stop any active run cleanly before tearing the process down. cancel()
+            # terminates the backend subprocesses and lets the run thread mark jobs
+            # CANCELLED and finalize stats/logs; without this the daemon run thread
+            # would be killed mid-copy when the process exits, orphaning rclone.
+            try:
+                if manager.is_running:
+                    manager.cancel()
+                    manager.wait(timeout=30)
+            except Exception:
+                pass
+            server.should_exit = True
+            server_thread.join(timeout=10)
+            icon.stop()
+
+        icon = pystray.Icon(
+            "ssh-sync",
+            icon=_icon_image(),
+            title=f"SSH-Sync ({url})",
+            menu=pystray.Menu(
+                pystray.MenuItem("Open UI", on_open, default=True),
+                pystray.MenuItem("Copy URL", on_copy_url),
+                pystray.MenuItem("Close", on_close),
+            ),
+        )
+        icon.run()
+        return 0
+    finally:
+        tray_lock.release()
 
 
 if __name__ == "__main__":

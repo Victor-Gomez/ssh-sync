@@ -5,7 +5,9 @@ import json
 import pytest
 
 from sshsync.config import (
+    ConfigConflictError,
     ConfigError,
+    config_version,
     job_selector,
     load_config,
     parse_selector,
@@ -83,6 +85,22 @@ def test_save_config_leaves_no_temp_files(tmp_path, sample_config):
     path = tmp_path / "out.json"
     save_config(sample_config, path)
     assert [entry.name for entry in tmp_path.iterdir()] == ["out.json"]
+
+
+def test_dynamic_ssh_sync_config_env_var(tmp_path, sample_config, monkeypatch):
+    path = tmp_path / "dynamic.json"
+    path.write_text(json.dumps(sample_config), encoding="utf-8")
+    monkeypatch.setenv("SSH_SYNC_CONFIG", str(path))
+    assert load_config() == sample_config
+
+
+def test_save_config_conflict_raises_error(tmp_path, sample_config):
+    path = tmp_path / "out.json"
+    save_config(sample_config, path)
+    version = config_version(path)
+    assert save_config(sample_config, path, expected_version=version) == path
+    with pytest.raises(ConfigConflictError, match="changed on disk"):
+        save_config(sample_config, path, expected_version="stale:version")
 
 
 # -- selectors -------------------------------------------------------------

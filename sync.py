@@ -6,8 +6,24 @@ Usage:
 """
 
 import sys
-
-from sshsync.cli import run
+import traceback
 
 if __name__ == "__main__":
-    sys.exit(run())
+    try:
+        from sshsync.cli import run
+
+        sys.exit(run())
+    except Exception:
+        traceback.print_exc()
+        if (
+            "--no-wait" not in sys.argv[1:]
+            and sys.stdin is not None
+            and sys.stdout is not None
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+        ):
+            try:
+                input("Press Enter to exit...")
+            except EOFError:
+                pass
+        sys.exit(1)

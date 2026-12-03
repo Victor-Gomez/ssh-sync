@@ -213,6 +213,13 @@
           <label class="field flex-1 basis-44" data-only="rclone"><span>Server</span>
             <select class="input" id="job-server"></select>
           </label>
+          <label class="field flex-1 basis-44" data-only="rclone"><span>Transport</span>
+            <select class="input" id="job-transport">
+              <option value="">Default (server)</option>
+              <option value="sftp">sftp — over SSH</option>
+              <option value="webdav">webdav — ephemeral LAN HTTP</option>
+            </select>
+          </label>
         </div>
 
         <label class="field"><span>Source</span>
@@ -298,6 +305,12 @@
         </label>
         <label class="field"><span>SSH key path</span>
           <input class="input mono" id="server-key" placeholder="~/.ssh/id_ed25519">
+        </label>
+        <label class="field"><span>Default transport</span>
+          <select class="input" id="server-transport">
+            <option value="sftp">sftp — over SSH</option>
+            <option value="webdav">webdav — ephemeral LAN HTTP</option>
+          </select>
         </label>
 
         <p class="text-xs text-dim">Renaming a server updates every job that references it.</p>

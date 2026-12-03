@@ -233,6 +233,9 @@ def test_temp_rclone_config_contains_the_server_details(tmp_path, monkeypatch):
     # hash paths containing cmd metacharacters, which fails those files as
     # "corrupted on transfer".
     assert "disable_hashcheck = true" in content
+    assert "shell_type = none" in content
+    assert "chunk_size = 255k" in content
+    assert "ciphers = aes128-gcm@openssh.com" in content
 
 
 def test_temp_rclone_config_rejects_incomplete_servers():
@@ -267,9 +270,7 @@ def test_check_local_device_access(monkeypatch):
     assert "No mounted drive matches" in reason
 
     # Device mounted on another drive letter (H:\) still matches and retargets.
-    monkeypatch.setattr(
-        commands, "iter_mounted_drive_roots", lambda: ["C:\\", "H:\\"]
-    )
+    monkeypatch.setattr(commands, "iter_mounted_drive_roots", lambda: ["C:\\", "H:\\"])
     monkeypatch.setattr(
         commands,
         "get_volume_ids",
@@ -321,3 +322,74 @@ def test_check_local_device_access(monkeypatch):
     )
     assert not allowed
     assert "not on a local drive letter" in reason
+
+
+def test_robocopy_threads_respects_device_id_and_override(monkeypatch):
+    monkeypatch.setattr(commands, "_resolve_executable", lambda name: "robocopy")
+    monkeypatch.setattr(commands, "resolve_device_destination", lambda job: "D:/dst")
+
+    default_cmd = commands.build_robocopy_command(
+        {"name": "Local", "type": "robocopy", "source": "C:/src", "destination": "D:/dst"}
+    )
+    assert f"/MT:{commands.ROBOCOPY_THREADS}" in default_cmd
+
+    removable_cmd = commands.build_robocopy_command(
+        {
+            "name": "Ext",
+            "type": "robocopy",
+            "source": "C:/src",
+            "destination": "D:/dst",
+            "device_id": "A1B2-C3D4",
+        }
+    )
+    assert f"/MT:{commands.ROBOCOPY_REMOVABLE_THREADS}" in removable_cmd
+
+    override_cmd = commands.build_robocopy_command(
+        {
+            "name": "Custom",
+            "type": "robocopy",
+            "source": "C:/src",
+            "destination": "D:/dst",
+            "device_id": "A1B2-C3D4",
+            "robocopy_threads": 2,
+        }
+    )
+    assert "/MT:2" in override_cmd
+
+
+def test_webdav_root_and_relpath():
+    assert commands.webdav_root_and_relpath("D:/Fotos/zTools") == ("D:/", "Fotos/zTools")
+    assert commands.webdav_root_and_relpath("/C:/Projects") == ("C:/", "Projects")
+    assert commands.webdav_root_and_relpath("/srv/backup/Docs") == (
+        "/",
+        "srv/backup/Docs",
+    )
+
+
+def test_temp_webdav_rclone_config_and_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(commands, "_resolve_executable", lambda *a, **kw: "rclone")
+    path = commands.create_temp_webdav_rclone_config(
+        "http://192.168.1.25:18420", "u1", "OBSCURED"
+    )
+    content = commands.Path(path).read_text(encoding="utf-8")
+    commands.os.remove(path)
+
+    assert "type = webdav" in content
+    assert "url = http://192.168.1.25:18420" in content
+    assert "vendor = rclone" in content
+    assert "user = u1" in content
+    assert "pass = OBSCURED" in content
+
+    cmd = commands.build_rclone_command(
+        {
+            "name": "Fotos",
+            "type": "rclone",
+            "source": "D:/Fotos",
+            "destination": "D:/Fotos",
+        },
+        "webdav.conf",
+        transport="webdav",
+    )
+    assert "syncremote:Fotos" in cmd
+    assert "--no-update-dir-modtime" not in cmd

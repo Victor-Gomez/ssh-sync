@@ -181,3 +181,24 @@ def test_rclone_non_error_lines_are_ignored(line):
 def test_robocopy_error_line_is_detected():
     assert _is_error_line("2026/09/03 ERROR 32 (0x00000020) Copying File", "robocopy")
     assert not _is_error_line("   Files :  10  8  8  0  0  0", "robocopy")
+
+
+def test_robocopy_parser_extracts_total_bytes():
+    from sshsync.executor import RobocopyParser, new_stats
+
+    parser = RobocopyParser()
+    stats = new_stats()
+    parser.feed(stats, "   Bytes :   2.00 m   1.00 m   1.00 m   0   0   512.00 k")
+    assert stats["total_bytes"] == 2 * 1024 * 1024
+    assert stats["uploaded_bytes"] == 1024 * 1024
+    assert stats["deleted_bytes"] == 512 * 1024
+
+
+def test_rclone_parser_feed_returns_changed_flag():
+    from sshsync.executor import RcloneParser, new_stats
+
+    parser = RcloneParser()
+    stats = new_stats()
+    assert parser.feed(stats, "2026/09/03 NOTICE: nothing changed") is False
+    assert parser.feed(stats, "Transferred: 100 MiB / 200 MiB, 50%") is True
+    assert parser.feed(stats, "Transferred: 100 MiB / 200 MiB, 50%") is False

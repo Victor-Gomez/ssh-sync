@@ -17,26 +17,56 @@ import threading
 from collections import deque
 from datetime import datetime, timezone
 
+from ..commands import ProbeService, resolve_device_destination
 from ..config import ConfigError, job_selector, load_config, select_jobs
+from ..locks import RunLock
+from ..paths import RUN_LOCK_PATH
+from ..planner import job_io_paths, job_lane, paths_overlap
 from ..runner import SyncRunner
 
 # Events retained for clients that connect mid-run, so a late browser can
 # replay recent activity instead of showing a blank screen.
 EVENT_HISTORY_LIMIT = 500
+SUBSCRIBER_QUEUE_SIZE = 256
+
+
+def _enqueue_event(queue, event):
+    """Push `event` onto a bounded subscriber queue without raising QueueFull."""
+    try:
+        queue.put_nowait(event)
+    except asyncio.QueueFull:
+        if event.get("type") == "job_updated":
+            return
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
 
 
 def _timestamp():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-class RunManager:
-    """Owns the single active sync run and fans its events out to WebSockets."""
+_UNSET_LOCK = object()
 
-    def __init__(self, loop=None):
+
+class RunManager:
+    """Owns active sync runs and fans their events out to WebSockets."""
+
+    def __init__(self, loop=None, probe_service=None, lock_path=_UNSET_LOCK):
         self._loop = loop
         self._lock = threading.Lock()
+        self.probe_service = probe_service or ProbeService()
+        self._lock_path = RUN_LOCK_PATH if lock_path is _UNSET_LOCK else lock_path
+        self._run_lock = None
         self._runner = None
         self._thread = None
+        self._active_runs = {}
+        self._run_seq = 0
         self._subscribers = set()
         self._history = deque(maxlen=EVENT_HISTORY_LIMIT)
         # Runs waiting their turn: each is {"id", "selectors", "dry_run"}. The
@@ -51,6 +81,7 @@ class RunManager:
             "dry_run": False,
             "started_at": None,
             "finished_at": None,
+            "elapsed_seconds": 0.0,
             "jobs": [],
             "result": None,
             "error": None,
@@ -64,15 +95,29 @@ class RunManager:
 
     def subscribe(self):
         """Register a queue receiving future events; returns `(queue, snapshot)`."""
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=SUBSCRIBER_QUEUE_SIZE)
+        device_status = {}
+        try:
+            config = load_config()
+            device_status = self.probe_service.check_devices(config["sync_jobs"])
+        except Exception:
+            pass
         with self._lock:
             self._subscribers.add(queue)
+            state = self._public_state()
+            state["device_status"] = device_status
             snapshot = {
                 "type": "snapshot",
-                "state": self._public_state(),
+                "state": state,
                 "events": list(self._history),
             }
         return queue, snapshot
+
+    @property
+    def has_subscribers(self):
+        """Report whether any WebSocket client is currently connected."""
+        with self._lock:
+            return bool(self._subscribers)
 
     def unsubscribe(self, queue):
         """Drop a subscriber queue."""
@@ -87,7 +132,8 @@ class RunManager:
         """
         event = {"at": _timestamp(), **event}
         with self._lock:
-            self._history.append(event)
+            if event.get("type") != "job_updated":
+                self._history.append(event)
             queues = list(self._subscribers)
             loop = self._loop
 
@@ -95,7 +141,7 @@ class RunManager:
             return
         for queue in queues:
             # The runner emits from worker threads, so hop back to the loop.
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+            loop.call_soon_threadsafe(_enqueue_event, queue, event)
 
     # -- state -------------------------------------------------------------
 
@@ -106,9 +152,25 @@ class RunManager:
     def _public_state(self):
         state = dict(self._state)
         state["queue"] = self._queue_public()
-        if self._runner is not None:
-            state["jobs"] = self._runner.job_states
+        state["server_status"] = self.probe_service.snapshot_servers()
+        if self._active_runs:
+            jobs = []
+            for active in self._active_runs.values():
+                for j in active["runner"].job_states:
+                    jobs.append(
+                        {**j, "stats": dict(j["stats"])} if "stats" in j else dict(j)
+                    )
+            state["jobs"] = jobs
+            if self._runner is not None:
+                state["elapsed"] = self._runner.elapsed_text
+                state["elapsed_seconds"] = getattr(self._runner, "elapsed", 0.0)
+        elif self._runner is not None:
+            state["jobs"] = [
+                {**j, "stats": dict(j["stats"])} if "stats" in j else dict(j)
+                for j in self._runner.job_states
+            ]
             state["elapsed"] = self._runner.elapsed_text
+            state["elapsed_seconds"] = getattr(self._runner, "elapsed", 0.0)
         return state
 
     @property
@@ -125,91 +187,156 @@ class RunManager:
 
     # -- launching ---------------------------------------------------------
 
+    @staticmethod
+    def _candidate_footprint(config, jobs):
+        """Compute `(lanes, io_paths)` for a candidate list of jobs."""
+        servers_by_name = {
+            server.get("name"): server for server in config.get("servers", [])
+        }
+        lanes = {job_lane(job) for job in jobs}
+        io_paths = [
+            job_io_paths(
+                job, servers_by_name, resolve_destination=resolve_device_destination
+            )
+            for job in jobs
+        ]
+        return lanes, io_paths
+
+    def _conflicts_with_active_locked(self, candidate_lanes, candidate_io_paths):
+        """Return True if any active run shares a lane or overlaps local I/O paths."""
+        for active in self._active_runs.values():
+            if candidate_lanes & active["lanes"]:
+                return True
+            for c_read, c_write in candidate_io_paths:
+                for a_read, a_write in active["io_paths"]:
+                    if (
+                        paths_overlap(a_write, c_read)
+                        or paths_overlap(a_write, c_write)
+                        or paths_overlap(a_read, c_write)
+                    ):
+                        return True
+        return False
+
+    def _try_acquire_run_lock_locked(self):
+        if (
+            not self._active_runs
+            and self._lock_path is not None
+            and self._run_lock is None
+        ):
+            self._run_lock = RunLock(self._lock_path).acquire()
+
+    def _release_run_lock_locked(self):
+        if not self._active_runs and self._run_lock is not None:
+            self._run_lock.release()
+            self._run_lock = None
+
     def _build_and_register_locked(self, config, jobs, dry_run):
-        """Wire up a runner for `jobs` and mark a run as started.
+        """Wire up a runner for `jobs` and register it as an active lane run.
 
         Returns the not-yet-started thread; the caller starts it once the lock
-        is released. Assumes `self._lock` is held and no run is in progress.
+        is released. Assumes `self._lock` is held.
         """
-        runner = SyncRunner(config, jobs, dry_run=dry_run, on_event=self._publish)
+        self._try_acquire_run_lock_locked()
+        self._run_seq += 1
+        run_id = self._run_seq
+        runner = SyncRunner(
+            config,
+            jobs,
+            dry_run=dry_run,
+            on_event=self._publish,
+            lock_path=None,
+            probe_cache=self.probe_service,
+        )
+        lanes, io_paths = self._candidate_footprint(config, jobs)
+        selectors = {job_selector(job) for job in jobs}
+        thread = threading.Thread(
+            target=self._run,
+            args=(run_id, runner),
+            name=f"sync-run-{run_id}",
+            daemon=True,
+        )
+        self._active_runs[run_id] = {
+            "id": run_id,
+            "runner": runner,
+            "thread": thread,
+            "lanes": lanes,
+            "io_paths": io_paths,
+            "selectors": selectors,
+        }
         self._runner = runner
-        self._active_selectors = {job_selector(job) for job in jobs}
+        self._thread = thread
+        self._active_selectors |= selectors
         self._state.update(
             running=True,
             dry_run=bool(dry_run),
-            started_at=_timestamp(),
+            started_at=self._state["started_at"] or _timestamp(),
             finished_at=None,
             jobs=runner.job_states,
             result=None,
             error=None,
         )
-        thread = threading.Thread(
-            target=self._run, args=(runner,), name="sync-run", daemon=True
-        )
-        self._thread = thread
         return thread
 
-    def _launch_next_locked(self, config):
-        """Promote the front of the queue to a live run.
-
-        Skips entries that no longer resolve to any enabled job — a job may have
-        been disabled or removed while it waited. Returns the thread to start, or
-        None if the queue is empty. Assumes `self._lock` is held and idle.
-        """
-        while self._queue:
-            entry = self._queue.pop(0)
+    def _launch_ready_locked(self, config):
+        """Promote any queued entries whose lane and local paths are now free."""
+        threads = []
+        remaining = []
+        for entry in self._queue:
             try:
                 jobs = select_jobs(config, entry["selectors"])
             except ConfigError:
                 jobs = []
             if not jobs:
                 continue
-            return self._build_and_register_locked(config, list(jobs), entry["dry_run"])
-        return None
+            lanes, io_paths = self._candidate_footprint(config, jobs)
+            if not self._conflicts_with_active_locked(lanes, io_paths):
+                threads.append(
+                    self._build_and_register_locked(config, list(jobs), entry["dry_run"])
+                )
+            else:
+                remaining.append(entry)
+        self._queue = remaining
+        return threads
 
     # -- control -----------------------------------------------------------
 
     def submit(self, items):
-        """Run or queue a batch of run requests.
-
-        `items` is a list of `{"selectors", "dry_run"}`. Each becomes its own
-        run: the first starts immediately if nothing is in progress, the rest
-        queue. A request is skipped when any of its jobs is already running or
-        already queued, so no job is ever lined up twice.
-
-        Returns the current state (including the queue).
-        """
+        """Run or queue a batch of run requests with lane-aware concurrency."""
         config = load_config()
-        # Resolve every request up front so a bad selector fails the call rather
-        # than sitting silently in the queue.
         resolved = []
         for item in items:
             selectors = item.get("selectors") or None
             jobs = select_jobs(config, selectors)
             resolved.append((list(jobs), bool(item.get("dry_run", False))))
 
-        thread = None
+        threads = []
         with self._lock:
-            taken = set(self._active_selectors) if self._state["running"] else set()
+            taken = set(self._active_selectors)
             for entry in self._queue:
                 taken.update(entry["selectors"])
 
             for jobs, dry_run in resolved:
                 selectors = [job_selector(job) for job in jobs]
                 if any(selector in taken for selector in selectors):
-                    continue  # already running or already queued
-                self._queue_seq += 1
-                self._queue.append(
-                    {"id": self._queue_seq, "selectors": selectors, "dry_run": dry_run}
-                )
+                    continue
+                lanes, io_paths = self._candidate_footprint(config, jobs)
+                if not self._conflicts_with_active_locked(lanes, io_paths):
+                    threads.append(self._build_and_register_locked(config, jobs, dry_run))
+                else:
+                    self._queue_seq += 1
+                    self._queue.append(
+                        {
+                            "id": self._queue_seq,
+                            "selectors": selectors,
+                            "dry_run": dry_run,
+                        }
+                    )
                 taken.update(selectors)
 
-            if not self._state["running"]:
-                thread = self._launch_next_locked(config)
             queue_snapshot = self._queue_public()
 
         self._publish({"type": "queue_updated", "queue": queue_snapshot})
-        if thread is not None:
+        for thread in threads:
             thread.start()
         return self.state
 
@@ -225,8 +352,8 @@ class RunManager:
             self._publish({"type": "queue_updated", "queue": queue_snapshot})
         return self.state
 
-    def _run(self, runner):
-        """Body of the background run thread."""
+    def _run(self, run_id, runner):
+        """Body of one background run thread."""
         error = None
         result = None
         try:
@@ -242,55 +369,55 @@ class RunManager:
         except ConfigError:
             config = None
 
+        threads = []
+        queue_snapshot = None
         with self._lock:
-            self._state.update(
-                running=False,
-                finished_at=_timestamp(),
-                result=result.to_dict() if result is not None else None,
-                error=error,
-            )
-            self._active_selectors = set()
-            thread = self._launch_next_locked(config) if config is not None else None
-            queue_snapshot = self._queue_public() if thread is not None else None
+            finished = self._active_runs.pop(run_id, None)
+            if finished is not None:
+                self._active_selectors -= finished["selectors"]
+            if config is not None and self._queue:
+                threads = self._launch_ready_locked(config)
+                if threads:
+                    queue_snapshot = self._queue_public()
+            if not self._active_runs:
+                self._state.update(
+                    running=False,
+                    started_at=None,
+                    finished_at=_timestamp(),
+                    result=result.to_dict() if result is not None else None,
+                    error=error,
+                )
+                self._release_run_lock_locked()
 
         if error is not None:
             # run_finished never fired, so tell clients the run is over anyway.
             self._publish({"type": "run_failed", "error": error})
         if queue_snapshot is not None:
-            # A queued run was promoted; its own run_started follows from the
-            # runner, but the queue shrank, so refresh the pending list too.
             self._publish({"type": "queue_updated", "queue": queue_snapshot})
-        if thread is not None:
+        for thread in threads:
             thread.start()
 
     def wait(self, timeout=None):
-        """Block until the active run thread finishes; no-op when idle.
-
-        Used at shutdown so a cancelled run can terminate its subprocesses and
-        finalize (CANCELLED status, stats, logs) before the process exits.
-        Because `cancel()` also clears the queue, no new run is promoted while
-        waiting, so the thread this joins is the last one to run.
-        """
+        """Block until all active run threads finish; no-op when idle."""
         with self._lock:
-            thread = self._thread
-        if thread is not None:
+            threads = [active["thread"] for active in self._active_runs.values()]
+            if not threads and self._thread is not None:
+                threads = [self._thread]
+        for thread in threads:
             thread.join(timeout)
 
     def cancel(self):
-        """Stop the active run and clear the queue.
-
-        A stop is a full stop: anything still waiting is dropped rather than
-        started the moment the current run ends.
-        """
+        """Stop all active runs and clear the queue."""
         with self._lock:
-            runner = self._runner if self._state["running"] else None
+            runners = [active["runner"] for active in self._active_runs.values()]
             had_queued = bool(self._queue)
             self._queue = []
             queue_snapshot = self._queue_public()
 
         if had_queued:
             self._publish({"type": "queue_updated", "queue": queue_snapshot})
-        if runner is None:
+        if not runners:
             raise RuntimeError("No sync run is in progress.")
-        runner.cancel()
+        for runner in runners:
+            runner.cancel()
         return self.state

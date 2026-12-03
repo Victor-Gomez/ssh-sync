@@ -119,3 +119,31 @@ def test_parse_device_id_accepts_serial_and_guid():
     )
     assert parse_device_id("not-a-device-id") is None
     assert parse_device_id("") is None
+
+
+def test_profile_directory_skips_excludes_and_honors_cancel(tmp_path):
+    import threading
+
+    from sshsync.utils import profile_directory
+
+    (tmp_path / "keep.txt").write_bytes(b"12345")
+    (tmp_path / "skip.tmp").write_bytes(b"99999999")
+    nm = tmp_path / "node_modules"
+    nm.mkdir()
+    (nm / "pkg.js").write_bytes(b"abcdefg")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "ok.txt").write_bytes(b"123")
+
+    count, total = profile_directory(
+        tmp_path,
+        exclude_dirnames=["node_modules"],
+        exclude_filenames=["*.tmp"],
+    )
+    assert count == 2
+    assert total == 8
+
+    cancel = threading.Event()
+    cancel.set()
+    c_count, c_total = profile_directory(tmp_path, cancel_event=cancel)
+    assert (c_count, c_total) == (0, 0)

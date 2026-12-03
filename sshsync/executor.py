@@ -95,7 +95,8 @@ class RcloneParser:
     _ELAPSED = re.compile(r"Elapsed time:\s+(.+)")
 
     def feed(self, stats, line):
-        """Fold one output line into the running stats record."""
+        """Fold one output line into the running stats record; return True if changed."""
+        before = dict(stats)
         if " ERROR : " in line:
             stats["error_count"] += 1
             stats["last_error"] = line.split(" ERROR : ", 1)[1].strip()
@@ -128,6 +129,8 @@ class RcloneParser:
             if match:
                 stats["elapsed"] = match.group(1).strip()
 
+        return stats != before
+
     def finalize(self, stats, exit_code):
         """Apply end-of-run corrections. rclone needs none."""
 
@@ -150,7 +153,8 @@ class RobocopyParser:
         self._last_error_line = ""
 
     def feed(self, stats, line):
-        """Fold one output line into the running stats record."""
+        """Fold one output line into the running stats record; return True if changed."""
+        before = dict(stats)
         if "ERROR" in line.upper():
             self._last_error_line = line.strip()
 
@@ -165,12 +169,15 @@ class RobocopyParser:
             stats["checks_done"] = min(total, copied + skipped + mismatch + failed)
             if failed:
                 stats["error_count"] = max(stats["error_count"], failed)
-            return
+            return stats != before
 
         match = self._BYTES.match(line)
         if match:
+            stats["total_bytes"] = parse_robocopy_size(match.group(1))
             stats["uploaded_bytes"] = parse_robocopy_size(match.group(2))
             stats["deleted_bytes"] = parse_robocopy_size(match.group(6))
+
+        return stats != before
 
     def finalize(self, stats, exit_code):
         """Reconcile errors against the exit code.
@@ -262,9 +269,10 @@ def stream_command(
             if error_buffer is not None and _is_error_line(line, parser_mode):
                 error_buffer.append(line)
 
+            prev_elapsed = stats["elapsed"]
             stats["elapsed"] = format_elapsed(time.monotonic() - started_at)
-            parser.feed(stats, line)
-            if on_update is not None:
+            changed = parser.feed(stats, line)
+            if on_update is not None and (changed or stats["elapsed"] != prev_elapsed):
                 on_update(dict(stats))
 
         process.wait()

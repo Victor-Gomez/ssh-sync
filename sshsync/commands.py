@@ -1,11 +1,15 @@
 """Command builders and connectivity checks for the sync backends."""
 
+import base64
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .paths import PROJECT_ROOT
@@ -22,10 +26,10 @@ DEFAULT_TRANSFERS = 8
 DEFAULT_CHECKERS = 16
 
 # Bounds for the dynamically computed values. The ceilings keep a pathological
-# tree (huge, tiny-file) from spawning so many SFTP requests that the server or
-# the local FD limit becomes the bottleneck.
-MIN_TRANSFERS, MAX_TRANSFERS = 4, 64
-MIN_CHECKERS, MAX_CHECKERS = 8, 128
+# tree (huge, tiny-file) from spawning so many SFTP requests that OpenSSH's
+# MaxSessions/MaxStartups or the local FD limit becomes the bottleneck.
+MIN_TRANSFERS, MAX_TRANSFERS = 4, 16
+MIN_CHECKERS, MAX_CHECKERS = 8, 32
 
 # Round-trip time assumed when a server cannot be probed, so tuning still leans
 # on file structure rather than collapsing to the minimum.
@@ -36,6 +40,7 @@ ASSUMED_LATENCY_MS = 20.0
 # 0.8s. Beyond 16 there was no further gain. Incompatible with /IPG and /EFSRAW,
 # neither of which this tool uses.
 ROBOCOPY_THREADS = 16
+ROBOCOPY_REMOVABLE_THREADS = 4
 
 # Volatile paths excluded from every job on both backends. Keep these as plain
 # names/globs: each builder renders them into its own syntax (rclone --exclude
@@ -45,6 +50,9 @@ GLOBAL_EXCLUDED_FILENAMES = ("*.db-wal", "*.db-shm")
 
 # The remote name written into every generated rclone config.
 RCLONE_REMOTE = "syncremote"
+
+SERVER_TRANSPORTS = ("sftp", "webdav")
+DEFAULT_WEBDAV_PORT_RANGE = (18420, 18450)
 
 # Loopback aliases, tried in order when a server is configured as "localhost",
 # so a host that only listens on one address family still resolves.
@@ -383,9 +391,7 @@ def compute_rclone_concurrency(file_count, total_bytes, latency_ms=None):
     else:
         base_checkers = 96
 
-    checkers = _clamp(
-        round(base_checkers * latency_factor), MIN_CHECKERS, MAX_CHECKERS
-    )
+    checkers = _clamp(round(base_checkers * latency_factor), MIN_CHECKERS, MAX_CHECKERS)
     # A checker pool smaller than the transfer pool would bottleneck the compare
     # pass that gates the transfers.
     checkers = max(checkers, transfers)
@@ -426,9 +432,16 @@ def create_temp_rclone_config(server):
             # metacharacters such as "!" ("path is not valid in shell type cmd").
             # The dst hash then comes back empty, mismatches the source, and every
             # such file fails as "corrupted on transfer" despite uploading fine.
-            # cmd has no md5sum/sha1sum anyway, so disable remote hashing and let
-            # rclone compare on size + modtime instead.
+            # cmd has no md5sum/sha1sum anyway, so disable remote hashing and
+            # skip the startup shell-detection exec probe altogether.
             "disable_hashcheck = true",
+            "shell_type = none",
+            # OpenSSH supports up to 256 KiB SFTP packets; 255k avoids the 32 KiB
+            # default's packet/crypto overhead on LAN and WAN uploads.
+            "chunk_size = 255k",
+            # Prefer hardware-accelerated AES-GCM on x86-64 CPUs with AES-NI.
+            "ciphers = aes128-gcm@openssh.com aes256-gcm@openssh.com "
+            "chacha20-poly1305@openssh.com",
             "",
         ]
     )
@@ -447,6 +460,239 @@ def create_temp_rclone_config(server):
     return path
 
 
+def server_transport(server, job=None):
+    """Return the normalized transport ('sftp' or 'webdav') for a job/server."""
+    job_raw = str((job or {}).get("transport") or "").strip().lower()
+    if job_raw in SERVER_TRANSPORTS:
+        return job_raw
+    raw = str((server or {}).get("transport") or "sftp").strip().lower()
+    return raw if raw in SERVER_TRANSPORTS else "sftp"
+
+
+def webdav_root_and_relpath(destination):
+    """Split a remote destination into `(serve_root, relative_path)` for WebDAV.
+
+    Examples:
+        'D:/Fotos/zTools' -> ('D:/', 'Fotos/zTools')
+        '/C:/Projects'    -> ('C:/', 'Projects')
+        '/srv/backup'     -> ('/', 'srv/backup')
+    """
+    normalized = normalize_remote_path(destination)
+    if len(normalized) >= 3 and normalized[0] == "/" and normalized[2] == ":":
+        drive = normalized[1:3]
+        rest = normalized[3:].lstrip("/")
+        return f"{drive}/", rest
+    return "/", normalized.lstrip("/")
+
+
+def obscure_rclone_password(password):
+    """Obscure a plaintext password using `rclone obscure`."""
+    rclone_exe = _resolve_executable(
+        "rclone", "rclone.exe", fallback=PROJECT_ROOT / "rclone.exe"
+    )
+    if not rclone_exe:
+        raise RuntimeError("rclone was not found on PATH. Install rclone first.")
+    completed = subprocess.run(
+        [rclone_exe, "obscure", password],
+        capture_output=True,
+        text=True,
+        creationflags=no_window_flags(),
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def create_temp_webdav_rclone_config(url, user, obscured_pass):
+    """Write a throwaway WebDAV rclone config and return its path."""
+    content = "\n".join(
+        [
+            f"[{RCLONE_REMOTE}]",
+            "type = webdav",
+            f"url = {url}",
+            "vendor = rclone",
+            f"user = {user}",
+            f"pass = {obscured_pass}",
+            "",
+        ]
+    )
+    handle, path = tempfile.mkstemp(prefix="rclone-webdav-", suffix=".conf")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(content)
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+class RemoteWebDAVServer:
+    """Ephemeral `rclone serve webdav` launched on a remote host over SSH.
+
+    Keeps an SSH stdin pipe open; closing stdin (or process crash) causes the
+    remote wrapper to terminate its child `rclone.exe` cleanly.
+    """
+
+    def __init__(
+        self, server, serve_root, port_range=DEFAULT_WEBDAV_PORT_RANGE, port_offset=0
+    ):
+        self.server = server
+        self.serve_root = serve_root
+        self.port_range = (port_range[0] + port_offset, port_range[1])
+        self.port = None
+        self.url = None
+        self.user = secrets.token_urlsafe(12)
+        self.password = secrets.token_urlsafe(18)
+        self._process = None
+
+    def start(self, timeout_seconds=10.0):
+        """Start the remote WebDAV server and return `(url, user, obscured_pass)`."""
+        ssh_exe = _resolve_executable("ssh", "ssh.exe")
+        if not ssh_exe:
+            raise RuntimeError("OpenSSH client (ssh) not found on PATH.")
+
+        host = str(self.server.get("host", "")).strip()
+        user = str(self.server.get("user", "")).strip()
+        key_file = expand_path(str(self.server.get("ssh_key_path", ""))).strip()
+        ssh_port = str(self.server.get("port", 22)).strip()
+        start_port, end_port = self.port_range
+
+        ps_script = "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "$ipProps = [System.Net.NetworkInformation.IPGlobalProperties]",
+                "$used = @($ipProps::GetIPGlobalProperties().GetActiveTcpListeners() |",
+                "  ForEach-Object { $_.Port })",
+                "$port = $null",
+                f"for ($p = {start_port}; $p -le {end_port}; $p++) {{",
+                "  if ($used -notcontains $p) { $port = $p; break }",
+                "}",
+                "if (-not $port) { throw 'No free WebDAV port available' }",
+                (
+                    "$proc = Start-Process rclone -ArgumentList @("
+                    f"'serve','webdav',{_ps_quote(self.serve_root)},"
+                    "'--addr',\"0.0.0.0:$port\","
+                    f"'--user',{_ps_quote(self.user)},"
+                    f"'--pass',{_ps_quote(self.password)},"
+                    "'--log-level','ERROR'"
+                    ") -PassThru -NoNewWindow"
+                ),
+                "$deadline = (Get-Date).AddSeconds(8)",
+                "$ready = $false",
+                "while ((Get-Date) -lt $deadline) {",
+                "  if ($proc.HasExited) {",
+                '    throw "rclone exited early ($($proc.ExitCode))"',
+                "  }",
+                "  try {",
+                "    $c = [System.Net.Sockets.TcpClient]::new()",
+                "    $c.Connect('127.0.0.1', $port); $c.Close(); $ready = $true; break",
+                "  } catch { Start-Sleep -Milliseconds 100 }",
+                "}",
+                "if (-not $ready) {",
+                "  if (-not $proc.HasExited) {",
+                "    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue",
+                "  }",
+                "  throw 'WebDAV server timed out waiting to listen'",
+                "}",
+                'Write-Output "WEBDAV_READY $port $($proc.Id)"',
+                "[Console]::Out.Flush()",
+                "try { [Console]::In.ReadLine() | Out-Null } catch {}",
+                "if (-not $proc.HasExited) {",
+                "  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue",
+                "}",
+            ]
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+
+        for candidate_host in _ssh_candidate_hosts(host):
+            command = [
+                ssh_exe,
+                f"-i{key_file}",
+                f"-p{ssh_port}",
+                "-oBatchMode=yes",
+                "-oConnectTimeout=4",
+                "-oStrictHostKeyChecking=accept-new",
+                f"{user}@{candidate_host}",
+                f"powershell -NoProfile -EncodedCommand {encoded}",
+            ]
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=no_window_flags(),
+            )
+            self._process = proc
+
+            ready_line = self._read_ready_line(proc, timeout_seconds)
+            if ready_line and ready_line.startswith("WEBDAV_READY "):
+                parts = ready_line.split()
+                self.port = int(parts[1])
+                self.url = f"http://{candidate_host}:{self.port}"
+                obscured = obscure_rclone_password(self.password)
+                return self.url, self.user, obscured
+
+            stderr_text = ""
+            try:
+                stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+            except OSError:
+                pass
+            self.stop()
+            last_err = stderr_text or ready_line or "failed to start remote WebDAV server"
+
+        raise RuntimeError(
+            f"Could not start ephemeral WebDAV on '{self.server.get('name')}': {last_err}"
+        )
+
+    @staticmethod
+    def _read_ready_line(proc, timeout_seconds):
+        result = [None]
+
+        def _reader():
+            try:
+                result[0] = proc.stdout.readline().strip()
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_seconds)
+        return result[0]
+
+    def stop(self):
+        """Signal the remote WebDAV server to exit and tear down SSH."""
+        proc = self._process
+        self._process = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+
 def _resolve_concurrency(job, transfers, checkers):
     """Pick the transfers/checkers to use: explicit arg, then job override, then
     the static fallback. A caller passing computed values wins; a job may still
@@ -459,7 +705,12 @@ def _resolve_concurrency(job, transfers, checkers):
 
 
 def build_rclone_command(
-    job, rclone_config_path, dry_run=False, transfers=None, checkers=None
+    job,
+    rclone_config_path,
+    dry_run=False,
+    transfers=None,
+    checkers=None,
+    transport="sftp",
 ):
     """Build the rclone sync command for a job.
 
@@ -475,7 +726,11 @@ def build_rclone_command(
         raise RuntimeError("rclone was not found on PATH. Install rclone first.")
 
     source_dir = expand_path(require_job_value(job, "source", "rclone"))
-    destination = normalize_remote_path(require_job_value(job, "destination", "rclone"))
+    raw_destination = require_job_value(job, "destination", "rclone")
+    if transport == "webdav":
+        _, destination = webdav_root_and_relpath(raw_destination)
+    else:
+        destination = normalize_remote_path(raw_destination)
     transfers, checkers = _resolve_concurrency(job, transfers, checkers)
 
     command = [
@@ -485,20 +740,22 @@ def build_rclone_command(
         source_dir,
         f"{RCLONE_REMOTE}:{destination}",
         "--delete-during",
-        # No --fast-list: the SFTP backend does not implement ListR, so rclone
-        # ignores the flag entirely.
+        # No --fast-list: neither SFTP nor WebDAV implements ListR.
         "--create-empty-src-dirs",
         f"--transfers={transfers}",
         f"--checkers={checkers}",
         "--log-level=NOTICE",
         "--stats=1s",
         "--stats-log-level=NOTICE",
+    ]
+
+    if transport != "webdav":
         # Windows OpenSSH rejects setstat on directories with SSH_FX_FAILURE,
         # which fails the whole job. Directory mtimes are not used for syncing.
-        "--no-update-dir-modtime",
-        # Tolerate timestamp precision differences between local and remote.
-        "--modify-window=2s",
-    ]
+        command.append("--no-update-dir-modtime")
+
+    # Tolerate timestamp precision differences between local and remote.
+    command.append("--modify-window=2s")
 
     if dry_run:
         command.append("--dry-run")
@@ -525,9 +782,17 @@ def build_robocopy_command(job, dry_run=False):
     if level is not None:
         command.append(f"/LEV:{int(level)}")
 
+    threads = job.get("robocopy_threads")
+    if threads is None:
+        threads = (
+            ROBOCOPY_REMOVABLE_THREADS
+            if str(job.get("device_id") or "").strip()
+            else ROBOCOPY_THREADS
+        )
+
     command.extend(
         [
-            f"/MT:{ROBOCOPY_THREADS}",
+            f"/MT:{int(threads)}",
             "/r:3",  # Retry a failed file 3 times...
             "/w:3",  # ...waiting 3 seconds between attempts.
             "/NFL",  # Suppress per-file and per-directory listings so the
@@ -549,7 +814,12 @@ def build_robocopy_command(job, dry_run=False):
 
 
 def build_job_command(
-    job, rclone_config_path=None, dry_run=False, transfers=None, checkers=None
+    job,
+    rclone_config_path=None,
+    dry_run=False,
+    transfers=None,
+    checkers=None,
+    transport="sftp",
 ):
     """Build the command for any job, returning `(command, parser_mode)`."""
     job_type = str(job.get("type", "")).lower()
@@ -569,8 +839,149 @@ def build_job_command(
                 dry_run=dry_run,
                 transfers=transfers,
                 checkers=checkers,
+                transport=transport,
             ),
             "rclone",
         )
 
     raise RuntimeError(f"Unsupported job type '{job_type}'.")
+
+
+DEFAULT_PROBE_TTL = 45.0
+
+
+class ProbeService:
+    """Thread-safe parallel SSH and device-mount probe service with TTL caching."""
+
+    def __init__(self, ttl_seconds=DEFAULT_PROBE_TTL):
+        self.ttl_seconds = float(ttl_seconds)
+        self._lock = threading.Lock()
+        self._cache = {}
+        self._inflight = {}
+
+    def get_cached(self, name, max_age=None):
+        """Return a fresh cached probe dict for `name`, or None if missing/stale."""
+        ttl = self.ttl_seconds if max_age is None else float(max_age)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(name)
+            if entry is not None and (now - entry["checked_at"]) <= ttl:
+                return dict(entry)
+        return None
+
+    def snapshot_servers(self):
+        """Return cached `{name: {online, reason, latency_ms}}` without probing."""
+        with self._lock:
+            return {
+                name: {
+                    "online": entry["online"],
+                    "reason": entry["reason"],
+                    "latency_ms": entry["latency_ms"],
+                }
+                for name, entry in self._cache.items()
+            }
+
+    def invalidate(self, server_name):
+        """Drop any cached probe entry for `server_name`."""
+        with self._lock:
+            self._cache.pop(server_name, None)
+
+    def probe_server(self, server, force=False, max_age=None, probe_fn=None):
+        """Probe one server with TTL cache and single-flight deduplication."""
+        name = str(server.get("name", ""))
+        ttl = self.ttl_seconds if max_age is None else float(max_age)
+
+        while True:
+            with self._lock:
+                if not force:
+                    entry = self._cache.get(name)
+                    if (
+                        entry is not None
+                        and (time.monotonic() - entry["checked_at"]) <= ttl
+                    ):
+                        return dict(entry)
+                wait_event = self._inflight.get(name)
+                if wait_event is None:
+                    event = threading.Event()
+                    self._inflight[name] = event
+                    break
+            wait_event.wait()
+            force = False
+
+        try:
+            checker = probe_fn or check_server_ssh_access
+            reachable, reason = checker(server)
+            latency = measure_latency_ms(server) if reachable else None
+            entry = {
+                "online": reachable,
+                "reason": reason,
+                "latency_ms": latency,
+                "checked_at": time.monotonic(),
+            }
+            with self._lock:
+                self._cache[name] = entry
+            return dict(entry)
+        finally:
+            with self._lock:
+                done = self._inflight.pop(name, None)
+                if done is not None:
+                    done.set()
+
+    def probe_servers(self, servers, force=False, max_age=None, probe_fn=None):
+        """Probe all `servers` in parallel and return ordered status dicts."""
+        server_list = list(servers)
+        if not server_list:
+            return []
+
+        with ThreadPoolExecutor(
+            max_workers=len(server_list), thread_name_prefix="probe"
+        ) as pool:
+            futures = [
+                (
+                    server,
+                    pool.submit(
+                        self.probe_server,
+                        server,
+                        force=force,
+                        max_age=max_age,
+                        probe_fn=probe_fn,
+                    ),
+                )
+                for server in server_list
+            ]
+            results = []
+            for server, future in futures:
+                res = future.result()
+                results.append(
+                    {
+                        "name": server.get("name"),
+                        "host": server.get("host"),
+                        "online": res["online"],
+                        "reason": res["reason"],
+                        "latency_ms": res["latency_ms"],
+                    }
+                )
+        return results
+
+    @staticmethod
+    def check_devices(jobs):
+        """Return `{device_id: {mounted, drive, reason}}` for device-pinned jobs."""
+        statuses = {}
+        for job in jobs:
+            if str(job.get("type", "")).lower() != "robocopy":
+                continue
+            raw_id = str(job.get("device_id") or "").strip()
+            if not raw_id or raw_id in statuses:
+                continue
+            allowed, reason = check_local_device_access(job)
+            drive = ""
+            if allowed:
+                parsed = parse_device_id(raw_id)
+                if parsed is not None:
+                    drive = find_drive_for_device_id(parsed) or ""
+            statuses[raw_id] = {
+                "mounted": allowed,
+                "drive": drive,
+                "reason": reason,
+            }
+        return statuses

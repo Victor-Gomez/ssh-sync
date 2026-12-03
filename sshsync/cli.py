@@ -214,9 +214,17 @@ def main(argv=None):
     if not result.ok:
         raise RuntimeError(result.summary())
 
-    if not args.no_wait and _is_tty("stdin") and _is_tty("stdout"):
-        input("Press Enter to exit...")
+    _wait_before_exit(args.no_wait)
     return EXIT_OK
+
+
+def _wait_before_exit(no_wait=False):
+    """Pause before closing an interactive console window."""
+    if not no_wait and _is_tty("stdin") and _is_tty("stdout"):
+        try:
+            input("Press Enter to exit...")
+        except EOFError:
+            pass
 
 
 def _run_or_cancel(runner):
@@ -228,14 +236,17 @@ def _run_or_cancel(runner):
         raise
 
 
-def run():
+def run(argv=None):
     """Console entry point with top-level error handling."""
     console = Console(stderr=True)
+    no_wait = "--no-wait" in (sys.argv[1:] if argv is None else argv)
     try:
-        return main()
+        return main(argv)
     except KeyboardInterrupt:
         console.print("[yellow][WARN][/yellow] Interrupted.")
+        _wait_before_exit(no_wait)
         return EXIT_INTERRUPTED
     except Exception as exc:
         console.print(f"[red][ERROR][/red] {exc}")
+        _wait_before_exit(no_wait)
         return EXIT_ERROR

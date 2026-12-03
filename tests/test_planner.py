@@ -164,3 +164,23 @@ def test_dependencies_only_point_backwards():
     # Config order is authoritative: the upload was listed first, so it runs first.
     assert dependencies[0] == set()
     assert dependencies[1] == {0}
+
+
+def test_resolve_destination_detects_overlap_on_remapped_device_id():
+    from sshsync.planner import build_job_dependencies, build_job_lanes
+
+    jobs = [
+        {**robocopy("Stage", "C:/src", "G:/Backup/Docs"), "device_id": "A1B2-C3D4"},
+        rclone("Upload", "NAS", "H:/Backup/Docs", "/srv/docs"),
+    ]
+    lanes = build_job_lanes(jobs)
+    assert build_job_dependencies(jobs, lanes, SERVERS)[1] == set()
+    deps = build_job_dependencies(
+        jobs,
+        lanes,
+        SERVERS,
+        resolve_destination=lambda job: (
+            "H:/Backup/Docs" if job.get("device_id") else job["destination"]
+        ),
+    )
+    assert deps[1] == {0}

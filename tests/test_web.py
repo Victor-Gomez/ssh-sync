@@ -69,6 +69,33 @@ def test_put_config_rejects_invalid_payloads(client, config_file, sample_config)
     assert config_file.read_text(encoding="utf-8") == original
 
 
+def test_config_optimistic_concurrency_etag(client, config_file, sample_config):
+    initial = client.get("/api/config")
+    version = initial.json()["version"]
+    assert version
+    assert initial.headers.get("ETag") == version
+
+    sample_config["sync_jobs"][0]["destination"] = "E:/FirstUpdate"
+    ok_response = client.put(
+        "/api/config",
+        json=sample_config,
+        headers={"If-Match": version},
+    )
+    assert ok_response.status_code == 200
+    assert ok_response.json()["version"] != ""
+
+    sample_config["sync_jobs"][0]["destination"] = "E:/StaleUpdate"
+    conflict = client.put(
+        "/api/config",
+        json=sample_config,
+        headers={"If-Match": "stale-version"},
+    )
+    assert conflict.status_code == 409
+    assert "changed on disk" in conflict.json()["detail"]
+    saved = json.loads(config_file.read_text(encoding="utf-8"))
+    assert saved["sync_jobs"][0]["destination"] == "E:/FirstUpdate"
+
+
 def test_validate_endpoint_reports_without_saving(client, sample_config):
     assert client.post("/api/config/validate", json=sample_config).json()["valid"]
 
@@ -186,7 +213,7 @@ class _FakeRunner:
     """A runner that blocks in `run()` until released, so a test can control
     exactly when one run ends and the next is promoted."""
 
-    def __init__(self, config, jobs, dry_run=False, on_event=None):
+    def __init__(self, config, jobs, dry_run=False, on_event=None, **_kwargs):
         self.jobs = list(jobs)
         self.dry_run = dry_run
         self.job_states = [{"selector": job_selector(job)} for job in self.jobs]
@@ -220,11 +247,11 @@ def queue_manager(config_file, monkeypatch):
     """A RunManager whose runs are fake and instantly controllable."""
     monkeypatch.setattr(config_module, "CONFIG_PATH", config_file)
     monkeypatch.setattr(manager_module, "SyncRunner", _FakeRunner)
-    manager = RunManager()
+    manager = RunManager(lock_path=None)
     yield manager
     # Release any run still blocked in its gate so the daemon thread can exit.
-    if manager._runner is not None:
-        manager._runner.cancel()
+    for active in list(manager._active_runs.values()):
+        active["runner"].cancel()
 
 
 def test_first_request_runs_and_the_rest_queue(queue_manager):
@@ -271,10 +298,12 @@ def test_a_batch_starts_one_and_queues_the_rest_in_order(queue_manager):
             {"selectors": ["rclone:Local:Docs"]},
         ]
     )
+    # robocopy:Docs and rclone:Local:Docs share no lane or write/read overlap, so
+    # both start concurrently while rclone:NAS:Docs (reading D:/Backup/Docs) queues.
     assert _running_selector(queue_manager) == "robocopy:Docs"
+    assert len(queue_manager._active_runs) == 2
     assert [entry["selectors"] for entry in state["queue"]] == [
         ["rclone:NAS:Docs"],
-        ["rclone:Local:Docs"],
     ]
 
 
@@ -519,3 +548,126 @@ def test_logs_reject_a_date_that_escapes_the_log_directory(client, log_dir):
     response = client.get("/api/logs", params={"date": "../../../../etc/passwd"})
 
     assert response.status_code == 400
+
+
+def test_lifespan_cancels_active_run_on_shutdown(tmp_path, config_file, monkeypatch):
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(app_module, "CONFIG_PATH", config_file)
+
+    cancelled = threading.Event()
+    waited = threading.Event()
+
+    class StubManager(RunManager):
+        @property
+        def is_running(self):
+            return True
+
+        def cancel(self):
+            cancelled.set()
+            return True
+
+        def wait(self, timeout=None):
+            waited.set()
+            return True
+
+    monkeypatch.setattr(app_module, "RunManager", StubManager)
+    with TestClient(create_app()):
+        pass
+
+    assert cancelled.is_set()
+    assert waited.is_set()
+
+
+def test_logs_endpoint_returns_only_tail_limit(client, log_dir, monkeypatch):
+    monkeypatch.setattr(app_module, "LOG_TAIL_LIMIT", 5)
+    log_file = log_dir / "sync-2026-04-03.log"
+    log_file.write_text(
+        "\n".join(f"line-{i}" for i in range(20)) + "\n", encoding="utf-8"
+    )
+
+    payload = client.get("/api/logs", params={"date": "2026-04-03"}).json()
+    assert payload["exists"] is True
+    assert payload["lines"] == ["line-15", "line-16", "line-17", "line-18", "line-19"]
+
+
+def test_manager_history_skips_job_updated_and_bounds_subscriber_queues():
+    import asyncio
+
+    manager = RunManager()
+    manager._publish({"type": "run_started", "jobs": []})
+    manager._publish({"type": "log", "level": "info", "message": "hello"})
+    for i in range(1000):
+        manager._publish({"type": "job_updated", "index": 0, "seq": i})
+
+    history_types = [e["type"] for e in manager._history]
+    assert history_types == ["run_started", "log"]
+
+    queue = asyncio.Queue(maxsize=2)
+    manager_module._enqueue_event(queue, {"type": "log", "seq": 1})
+    manager_module._enqueue_event(queue, {"type": "log", "seq": 2})
+    # Full queue drops job_updated silently.
+    manager_module._enqueue_event(queue, {"type": "job_updated", "seq": 3})
+    assert queue.qsize() == 2
+    # Full queue evicts oldest to make room for lifecycle event.
+    manager_module._enqueue_event(queue, {"type": "run_finished", "seq": 4})
+    items = [queue.get_nowait(), queue.get_nowait()]
+    assert [item["seq"] for item in items] == [2, 4]
+
+
+def test_post_servers_check_probes_in_parallel(client, sample_config, monkeypatch):
+    sample_config["servers"].append(
+        {"name": "Third", "host": "10.0.0.3", "user": "u", "ssh_key_path": "k"}
+    )
+    client.put("/api/config", json=sample_config)
+
+    def slow_probe(server):
+        time.sleep(0.15)
+        return True, ""
+
+    monkeypatch.setattr(app_module, "check_server_ssh_access", slow_probe)
+    monkeypatch.setattr("sshsync.commands.measure_latency_ms", lambda s: 5.0)
+
+    started = time.monotonic()
+    response = client.post("/api/servers/check", json={})
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert len(response.json()["servers"]) == 3
+    assert elapsed < 0.40
+
+
+def test_disjoint_lanes_run_concurrently_while_conflicting_jobs_queue(
+    tmp_path, sample_config, monkeypatch
+):
+    sample_config["sync_jobs"][3]["enabled"] = True
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(sample_config), encoding="utf-8")
+    monkeypatch.setattr(config_module, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(manager_module, "SyncRunner", _FakeRunner)
+
+    manager = RunManager(lock_path=None)
+    try:
+        # robocopy:Archive (D:/Backup/Archive) and rclone:NAS:Docs (D:/Backup/Docs)
+        # are in different lanes and touch disjoint local paths -> both start!
+        state = manager.submit(
+            [
+                {"selectors": ["robocopy:Archive"]},
+                {"selectors": ["rclone:NAS:Docs"]},
+            ]
+        )
+        assert state["running"] is True
+        assert state["queue"] == []
+        assert len(manager._active_runs) == 2
+
+        # robocopy:Docs conflicts on both lane and D:/Backup/Docs -> queued!
+        state = manager.submit([{"selectors": ["robocopy:Docs"]}])
+        assert [entry["selectors"] for entry in state["queue"]] == [["robocopy:Docs"]]
+
+        # Finish both active runs -> robocopy:Docs is promoted.
+        for active in list(manager._active_runs.values()):
+            active["runner"].cancel()
+        assert _wait_until(lambda: not manager.state["queue"])
+        assert _wait_until(lambda: _running_selector(manager) == "robocopy:Docs")
+    finally:
+        for active in list(manager._active_runs.values()):
+            active["runner"].cancel()

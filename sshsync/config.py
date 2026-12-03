@@ -3,16 +3,43 @@
 import json
 import os
 import tempfile
+from pathlib import Path
 
-from .paths import CONFIG_PATH
+from .paths import CONFIG_PATH, get_config_path
 from .utils import parse_device_id
 
+_DEFAULT_CONFIG_PATH = CONFIG_PATH
+
 JOB_TYPES = ("rclone", "robocopy")
+SERVER_TRANSPORTS = ("sftp", "webdav")
 REQUIRED_SERVER_FIELDS = ("host", "user", "ssh_key_path")
 
 
 class ConfigError(RuntimeError):
     """Raised when config.json is missing, malformed or internally inconsistent."""
+
+
+class ConfigConflictError(ConfigError):
+    """Raised when saving config.json fails an optimistic concurrency check."""
+
+
+def _resolve_config_path(path=None):
+    """Return the target config path, honoring test monkeypatches on CONFIG_PATH."""
+    if path is not None:
+        return Path(path)
+    if CONFIG_PATH != _DEFAULT_CONFIG_PATH:
+        return CONFIG_PATH
+    return get_config_path()
+
+
+def config_version(path=None) -> str:
+    """Return a version token derived from the config file's mtime and size."""
+    config_path = _resolve_config_path(path)
+    try:
+        st = config_path.stat()
+    except OSError:
+        return "missing"
+    return f"{st.st_mtime_ns}:{st.st_size}"
 
 
 def load_config(path=None):
@@ -21,7 +48,7 @@ def load_config(path=None):
     Validation happens here rather than at use time so a typo surfaces before
     any backend runs, instead of halfway through a multi-job sync.
     """
-    config_path = path or CONFIG_PATH
+    config_path = _resolve_config_path(path)
     if not config_path.is_file():
         raise ConfigError(f"Missing config file: {config_path}")
 
@@ -34,14 +61,18 @@ def load_config(path=None):
     return config
 
 
-def save_config(config, path=None):
+def save_config(config, path=None, expected_version=None):
     """Validate and atomically write config.json.
 
     The write goes to a temp file in the same directory and is then renamed, so
     an interrupted save can never leave a truncated config behind.
     """
     validate_config(config)
-    config_path = path or CONFIG_PATH
+    config_path = _resolve_config_path(path)
+    if expected_version is not None:
+        current = config_version(config_path)
+        if current != expected_version:
+            raise ConfigConflictError("Config changed on disk. Reload and try again.")
     config_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload = json.dumps(config, indent=4, ensure_ascii=False) + "\n"
@@ -100,6 +131,17 @@ def _validate_servers(servers):
             if not str(server.get(field, "")).strip():
                 raise ConfigError(f"Server '{name}' missing required field '{field}'.")
 
+        transport = server.get("transport")
+        if (
+            transport is not None
+            and str(transport).strip()
+            and str(transport).strip().lower() not in SERVER_TRANSPORTS
+        ):
+            raise ConfigError(
+                f"Server '{name}' has invalid transport '{transport}'. "
+                f"Use one of: {', '.join(SERVER_TRANSPORTS)}."
+            )
+
     return server_names
 
 
@@ -149,6 +191,17 @@ def _validate_job(index, job, server_names):
         raise ConfigError(f"sync_jobs[{index}] (rclone job) must have a 'server' field.")
     if server_ref not in server_names:
         raise ConfigError(f"sync_jobs[{index}] references unknown server '{server_ref}'.")
+
+    transport = job.get("transport")
+    if (
+        transport is not None
+        and str(transport).strip()
+        and str(transport).strip().lower() not in SERVER_TRANSPORTS
+    ):
+        raise ConfigError(
+            f"sync_jobs[{index}] has invalid transport '{transport}'. "
+            f"Use one of: {', '.join(SERVER_TRANSPORTS)}."
+        )
 
 
 def known_server_names(config):

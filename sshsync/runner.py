@@ -11,24 +11,32 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
+from contextlib import nullcontext
 
 from .commands import (
+    RemoteWebDAVServer,
     build_job_command,
     check_local_device_access,
     check_server_ssh_access,
     compute_rclone_concurrency,
     create_temp_rclone_config,
+    create_temp_webdav_rclone_config,
     measure_latency_ms,
+    merge_excludes,
+    resolve_device_destination,
+    server_transport,
+    webdav_root_and_relpath,
 )
 from .config import job_selector
 from .executor import new_stats, stream_command
+from .locks import RunLock
 from .logs import LOG_ERROR_LINES, LOG_TAIL_LINES, write_failure_log
+from .paths import RUN_LOCK_PATH
 from .planner import build_job_dependencies, build_job_lanes, required_rclone_servers
-from .stats import append_job_stats
+from .stats import append_job_stats, summarize
 from .utils import (
     expand_path,
     format_elapsed,
-    get_directory_size_bytes,
     is_failed_exit_code,
     profile_directory,
 )
@@ -46,6 +54,13 @@ CONCURRENCY_FILE_CAP = 25_000
 # beats a blocking wait because an untimed lock acquire is not interruptible by
 # Ctrl+C on Windows.
 DEPENDENCY_POLL_SECONDS = 0.25
+
+# Grace period after process.terminate() before escalating to process.kill().
+TERMINATE_GRACE_SECONDS = 5.0
+
+# Throttle repeated RUNNING job_updated events to 4 Hz while always emitting
+# status transitions and final updates immediately.
+JOB_EMIT_INTERVAL_SECONDS = 0.25
 
 STATUS_PENDING = "PENDING"
 STATUS_RUNNING = "RUNNING"
@@ -132,14 +147,27 @@ class RunResult:
         }
 
 
+_UNSET_LOCK = object()
+
+
 class SyncRunner:
     """Run a selection of sync jobs with lane parallelism and live events."""
 
-    def __init__(self, config, jobs, dry_run=False, on_event=None):
+    def __init__(
+        self,
+        config,
+        jobs,
+        dry_run=False,
+        on_event=None,
+        lock_path=_UNSET_LOCK,
+        probe_cache=None,
+    ):
         self.config = config
         self.jobs = list(jobs)
         self.dry_run = bool(dry_run)
         self._on_event = on_event
+        self._lock_path = RUN_LOCK_PATH if lock_path is _UNSET_LOCK else lock_path
+        self._probe_cache = probe_cache
 
         self.servers_by_name = {
             server.get("name"): server for server in config.get("servers", [])
@@ -159,6 +187,10 @@ class SyncRunner:
         # the reading across all of its jobs.
         self._latency_ms = {}
         self._latency_lock = threading.Lock()
+        self._emit_lock = threading.Lock()
+        self._last_job_emit = {}
+        self._last_job_status = {}
+        self._webdav_servers = []
 
     # -- events ------------------------------------------------------------
 
@@ -180,7 +212,23 @@ class SyncRunner:
             pass
 
     def _emit_job(self, index):
-        self.emit("job_updated", index=index, job=self.job_states[index])
+        state = self.job_states[index]
+        status = state["status"]
+        now = time.monotonic()
+        with self._emit_lock:
+            prev_status = self._last_job_status.get(index)
+            last_emit = self._last_job_emit.get(index)
+            if (
+                status == STATUS_RUNNING
+                and prev_status == STATUS_RUNNING
+                and last_emit is not None
+                and (now - last_emit) < JOB_EMIT_INTERVAL_SECONDS
+            ):
+                return
+            self._last_job_status[index] = status
+            self._last_job_emit[index] = now
+            job_copy = {**state, "stats": dict(state["stats"])}
+        self.emit("job_updated", index=index, job=job_copy)
 
     @property
     def elapsed(self):
@@ -203,6 +251,8 @@ class SyncRunner:
             processes = list(self._active_processes)
         for process in processes:
             self._terminate(process)
+        if processes:
+            self._schedule_kill(processes)
         self.emit("cancelled")
 
     @property
@@ -217,6 +267,23 @@ class SyncRunner:
         except OSError:
             pass
 
+    @staticmethod
+    def _kill_lingering(processes):
+        for process in processes:
+            try:
+                poll = getattr(process, "poll", None)
+                if poll is None or poll() is None:
+                    process.kill()
+            except (OSError, AttributeError):
+                pass
+
+    def _schedule_kill(self, processes):
+        timer = threading.Timer(
+            TERMINATE_GRACE_SECONDS, self._kill_lingering, args=(list(processes),)
+        )
+        timer.daemon = True
+        timer.start()
+
     def _track_process(self, process, running):
         with self._process_lock:
             if not running:
@@ -227,28 +294,50 @@ class SyncRunner:
         if cancelled:
             # Cancellation raced the process start; stop it immediately.
             self._terminate(process)
+            self._schedule_kill([process])
 
     # -- run ---------------------------------------------------------------
 
     def run(self):
         """Execute every selected job and return a `RunResult`."""
+        lock_ctx = (
+            RunLock(self._lock_path) if self._lock_path is not None else nullcontext()
+        )
+        with lock_ctx:
+            return self._run_locked()
+
+    def _run_locked(self):
+        """Execute every selected job while holding the cross-process run lock."""
         self.started_at = time.monotonic()
-        self.emit("run_started", jobs=self.job_states, dry_run=self.dry_run)
+        self.emit(
+            "run_started",
+            jobs=[{**s, "stats": dict(s["stats"])} for s in self.job_states],
+            dry_run=self.dry_run,
+            elapsed_seconds=self.elapsed,
+        )
 
         offline_servers = self._check_servers()
         unavailable_devices = self._check_local_devices()
         runnable = self._mark_offline_jobs(offline_servers, unavailable_devices)
 
         if not runnable:
-            return self._finish(
-                offline_servers, unavailable_devices=unavailable_devices
-            )
+            return self._finish(offline_servers, unavailable_devices=unavailable_devices)
 
-        rclone_configs = self._create_rclone_configs(runnable)
+        rclone_configs = {}
+        try:
+            rclone_configs = self._create_rclone_configs(runnable)
+        except BaseException:
+            self._cleanup_rclone_configs(rclone_configs)
+            raise
         size_executor, size_futures = self._start_source_sizing()
 
         lanes = build_job_lanes(self.jobs)
-        dependencies = build_job_dependencies(self.jobs, lanes, self.servers_by_name)
+        dependencies = build_job_dependencies(
+            self.jobs,
+            lanes,
+            self.servers_by_name,
+            resolve_destination=resolve_device_destination,
+        )
         done_events = [threading.Event() for _ in self.jobs]
         lane_errors = []
 
@@ -319,6 +408,25 @@ class SyncRunner:
         self.emit("checking_servers", servers=server_names)
 
         offline = {}
+        if self._probe_cache is not None:
+            results = self._probe_cache.probe_servers(
+                [self.servers_by_name[name] for name in server_names],
+                max_age=30.0,
+            )
+            for res in results:
+                name = res["name"]
+                if res["online"]:
+                    with self._latency_lock:
+                        self._latency_ms[name] = res["latency_ms"]
+                else:
+                    offline[name] = res["reason"]
+                    self.emit(
+                        "log",
+                        level="warning",
+                        message=f"Server '{name}' is offline: {res['reason']}",
+                    )
+            return offline
+
         with ThreadPoolExecutor(
             max_workers=len(server_names), thread_name_prefix="ssh-check"
         ) as pool:
@@ -397,37 +505,62 @@ class SyncRunner:
         return runnable
 
     def _create_rclone_configs(self, runnable_indexes):
-        """Write one temporary rclone config per server actually being used."""
+        """Write one temporary rclone config per server (or WebDAV root) used."""
         configs = {}
         for index in runnable_indexes:
             job = self.jobs[index]
             if str(job.get("type", "")).lower() != "rclone":
                 continue
             server_name = job.get("server")
-            if server_name in configs:
-                continue
             server = self.servers_by_name.get(server_name)
             if not server:
                 raise RuntimeError(
                     f"Job '{job.get('name')}' references unknown server '{server_name}'."
                 )
-            configs[server_name] = create_temp_rclone_config(server)
+            if server_transport(server, job) == "webdav":
+                serve_root, _ = webdav_root_and_relpath(job.get("destination", ""))
+                key = (server_name, serve_root)
+                if key in configs:
+                    continue
+                webdav = RemoteWebDAVServer(
+                    server, serve_root, port_offset=len(self._webdav_servers)
+                )
+                self._webdav_servers.append(webdav)
+                url, user, obscured = webdav.start()
+                self.emit(
+                    "log",
+                    level="info",
+                    message=(
+                        f"Started ephemeral WebDAV for '{server_name}' ({serve_root}) "
+                        f"at {url}"
+                    ),
+                )
+                configs[key] = create_temp_webdav_rclone_config(url, user, obscured)
+            else:
+                if server_name in configs:
+                    continue
+                configs[server_name] = create_temp_rclone_config(server)
         return configs
 
-    @staticmethod
-    def _cleanup_rclone_configs(configs):
-        """Delete the generated rclone configs; they hold key paths."""
+    def _cleanup_rclone_configs(self, configs):
+        """Delete generated rclone configs and stop any ephemeral WebDAV servers."""
         for path in configs.values():
             try:
                 os.remove(path)
             except OSError:
                 pass
+        for webdav in self._webdav_servers:
+            try:
+                webdav.stop()
+            except Exception:
+                pass
+        self._webdav_servers.clear()
 
     def _start_source_sizing(self):
-        """Measure source tree sizes in the background.
+        """Measure rclone source tree sizes in the background.
 
-        The figure is only needed for the Files column and the stats record, so
-        jobs must not wait on the walk.
+        Robocopy reports its own total bytes directly, so only rclone jobs
+        need a background walk. The figure is advisory, so jobs never wait on it.
         """
         executor = ThreadPoolExecutor(
             max_workers=MAX_SIZING_WORKERS, thread_name_prefix="sizer"
@@ -440,16 +573,24 @@ class SyncRunner:
             except Exception:
                 value = 0
             for state in self.job_states:
-                if state["source"] == source:
+                if state["type"] != "robocopy" and state["source"] == source:
                     state["source_bytes"] = value
                     self._emit_job(state["index"])
 
-        for state in self.job_states:
+        for index, state in enumerate(self.job_states):
+            if state["type"] == "robocopy":
+                continue
             source = state["source"]
             if source in futures:
                 continue
+            dirnames, filenames = merge_excludes(self.jobs[index])
             future = executor.submit(
-                lambda path=source: get_directory_size_bytes(expand_path(path))
+                lambda path=source, dn=dirnames, fn=filenames: profile_directory(
+                    expand_path(path),
+                    exclude_dirnames=dn,
+                    exclude_filenames=fn,
+                    cancel_event=self._cancel_event,
+                )[1]
             )
             future.add_done_callback(lambda done, source=source: on_ready(source, done))
             futures[source] = future
@@ -457,15 +598,17 @@ class SyncRunner:
         return executor, futures
 
     @staticmethod
-    def _resolve_source_bytes(futures, source):
-        """Read a finished sizing result, defaulting to 0 on any failure."""
+    def _resolve_source_bytes(futures, source, stats=None, fallback=0):
+        """Return source bytes without blocking on an unfinished walk."""
+        if stats and stats.get("total_bytes"):
+            return int(stats["total_bytes"])
         future = futures.get(source)
-        if future is None:
-            return 0
+        if future is None or not future.done():
+            return int(fallback or 0)
         try:
             return int(future.result())
         except Exception:
-            return 0
+            return int(fallback or 0)
 
     # -- execution ---------------------------------------------------------
 
@@ -476,11 +619,23 @@ class SyncRunner:
         try:
             for index in indexes:
                 if index not in runnable:
+                    done_events[index].set()
                     continue
-                if self.cancelled or not self._wait_for_dependencies(
-                    dependencies[index], done_events
-                ):
+                ok, reason = self._wait_for_dependencies(dependencies[index], done_events)
+                if self.cancelled:
                     return
+                if not ok:
+                    state = self.job_states[index]
+                    state["status"] = STATUS_SKIPPED
+                    state["stats"]["last_error"] = reason
+                    self._emit_job(index)
+                    self.emit(
+                        "log",
+                        level="warning",
+                        message=f"Skipping job '{state['name']}': {reason}",
+                    )
+                    done_events[index].set()
+                    continue
                 try:
                     self._run_job(index, rclone_configs, size_futures)
                 finally:
@@ -491,12 +646,20 @@ class SyncRunner:
                 done_events[index].set()
 
     def _wait_for_dependencies(self, dependency_indexes, done_events):
-        """Block until prerequisites finish; return False if cancelled first."""
+        """Block until prerequisites finish; return `(ok, reason)`."""
         for index in dependency_indexes:
             while not done_events[index].wait(DEPENDENCY_POLL_SECONDS):
                 if self.cancelled:
-                    return False
-        return True
+                    return False, "cancelled"
+            dep_state = self.job_states[index]
+            dep_status = dep_state["status"]
+            if dep_status in (STATUS_FAIL, STATUS_CANCELLED, STATUS_SKIPPED):
+                dep_name = dep_state.get("name", str(index))
+                return (
+                    False,
+                    f"Prerequisite job '{dep_name}' did not succeed ({dep_status}).",
+                )
+        return True, ""
 
     def _server_latency_ms(self, server_name):
         """Round-trip time to a server, probed once and cached for the run."""
@@ -523,14 +686,43 @@ class SyncRunner:
         if job.get("transfers") or job.get("checkers"):
             return job.get("transfers"), job.get("checkers")
 
-        source = expand_path(str(job.get("source", "")))
-        file_count, total_bytes = profile_directory(
-            source, file_cap=CONCURRENCY_FILE_CAP
+        file_count = None
+        total_bytes = None
+        job_key = (
+            str(job.get("name", "")),
+            "rclone",
+            str(job.get("server", "")),
         )
+        try:
+            summary = summarize()
+            for entry in summary.get("jobs", []):
+                if (
+                    entry.get("name"),
+                    entry.get("type"),
+                    entry.get("server"),
+                ) == job_key:
+                    if (
+                        entry.get("last_checks_total", 0) > 0
+                        and entry.get("last_source_bytes", 0) > 0
+                    ):
+                        file_count = int(entry["last_checks_total"])
+                        total_bytes = int(entry["last_source_bytes"])
+                    break
+        except Exception:
+            pass
+
+        if file_count is None or total_bytes is None:
+            source = expand_path(str(job.get("source", "")))
+            dirnames, filenames = merge_excludes(job)
+            file_count, total_bytes = profile_directory(
+                source,
+                file_cap=CONCURRENCY_FILE_CAP,
+                exclude_dirnames=dirnames,
+                exclude_filenames=filenames,
+                cancel_event=self._cancel_event,
+            )
         latency = self._server_latency_ms(job.get("server"))
-        transfers, checkers = compute_rclone_concurrency(
-            file_count, total_bytes, latency
-        )
+        transfers, checkers = compute_rclone_concurrency(file_count, total_bytes, latency)
 
         capped = "+" if file_count >= CONCURRENCY_FILE_CAP else ""
         latency_text = f"{latency:.0f}ms" if latency is not None else "unknown"
@@ -555,12 +747,23 @@ class SyncRunner:
         self._emit_job(index)
 
         transfers, checkers = self._rclone_concurrency(job)
+        server_name = job.get("server")
+        server = self.servers_by_name.get(server_name)
+        transport = server_transport(server, job) if server else "sftp"
+        if transport == "webdav":
+            serve_root, _ = webdav_root_and_relpath(job.get("destination", ""))
+            rclone_cfg = rclone_configs.get((server_name, serve_root))
+        else:
+            rclone_cfg = rclone_configs.get(server_name)
+
+        extra_kwargs = {"transport": transport} if transport != "sftp" else {}
         command, parser_mode = build_job_command(
             job,
-            rclone_config_path=rclone_configs.get(job.get("server")),
+            rclone_config_path=rclone_cfg,
             dry_run=self.dry_run,
             transfers=transfers,
             checkers=checkers,
+            **extra_kwargs,
         )
 
         def on_update(current_stats):
@@ -578,6 +781,8 @@ class SyncRunner:
             error_buffer=error_lines,
         )
         state["stats"] = stats
+        if stats.get("total_bytes"):
+            state["source_bytes"] = int(stats["total_bytes"])
 
         if self.cancelled:
             state["status"] = STATUS_CANCELLED
@@ -586,6 +791,8 @@ class SyncRunner:
 
         if is_failed_exit_code(parser_mode, exit_code):
             state["status"] = STATUS_FAIL
+            if self._probe_cache is not None and parser_mode == "rclone":
+                self._probe_cache.invalidate(job.get("server"))
             log_path = write_failure_log(
                 job_name,
                 state["server"],
@@ -607,7 +814,12 @@ class SyncRunner:
             stats=stats,
             status=state["status"],
             exit_code=exit_code,
-            source_bytes=self._resolve_source_bytes(size_futures, state["source"]),
+            source_bytes=self._resolve_source_bytes(
+                size_futures,
+                state["source"],
+                stats=stats,
+                fallback=state.get("source_bytes", 0),
+            ),
             dry_run=self.dry_run,
         )
 

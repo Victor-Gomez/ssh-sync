@@ -181,8 +181,8 @@ function initTheme() {
 /** Read a JSON API response, surfacing FastAPI's `detail` as the error text. */
 async function api(path, options = {}) {
   const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers: { "Content-Type": "application/json", ...options.headers },
   });
   const text = await response.text();
   const payload = text ? JSON.parse(text) : null;
@@ -328,15 +328,20 @@ function storedStatus() {
 
 const state = {
   config: null,        // The saved config, as loaded from the server.
+  configVersion: null, // Optimistic concurrency token (ETag) for PUT /api/config.
   jobs: [],            // Per-job summaries derived from the saved config.
   servers: [],         // Server entries from the saved config.
   serverStatus: {},    // name -> {online, reason}, from the SSH probe.
   serverCheckedAt: {}, // name -> ISO time the probe last returned for it.
+  deviceStatus: {},    // device_id -> {mounted, drive, reason}.
   jobHistory: {},      // "name|type|server" -> aggregate from the history.
   live: {},            // selector -> live job state during a run.
   loaded: false,       // False until the config and its history have arrived.
   running: false,
+  runDryRun: false,
+  runStartedPerfMs: null,
   runElapsed: "",
+  historyDirty: false,
   queue: [],           // Jobs waiting their turn: {selector, label, dryRun}.
   device: storedDevice(),  // Device filter: "all", "local" or a server name.
   status: storedStatus(),  // Status filter: see STATUS_FILTERS below.
@@ -362,14 +367,39 @@ function clearResultTimers() {
 
 function retireResult(selector) {
   clearTimeout(resultTimers[selector]);
-  resultTimers[selector] = setTimeout(async () => {
+  resultTimers[selector] = setTimeout(() => {
     delete resultTimers[selector];
-    // Refresh the history first, so the card swaps straight to an accurate
-    // "just now" instead of flashing the previous run's timestamp.
-    await loadHistory();
     delete state.live[selector];
     renderJobs();
   }, RESULT_LINGER_MS);
+}
+
+function formatElapsedSeconds(totalSeconds) {
+  const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m${String(s).padStart(2, "0")}s`;
+  if (m > 0) return `${m}m${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+function recordJobHistoryInPlace(liveJob, endedAt) {
+  if (state.runDryRun) return;
+  if (liveJob.status !== "OK" && liveJob.status !== "FAIL") return;
+  const key = `${liveJob.name}|${liveJob.type}|${liveJob.server}`;
+  const entry = state.jobHistory[key] || {
+    name: liveJob.name,
+    type: liveJob.type,
+    server: liveJob.server,
+    runs: 0,
+    failures: 0,
+    last_ended_at: "",
+  };
+  entry.runs += 1;
+  if (liveJob.status === "FAIL") entry.failures += 1;
+  entry.last_ended_at = endedAt || new Date().toISOString();
+  state.jobHistory[key] = entry;
 }
 
 function historyFor(job) {
@@ -584,8 +614,12 @@ function deviceOnline(device) {
   return status.online !== false;
 }
 
-/** A job whose target device the SSH probe has reported as offline. */
+/** A job whose target device the SSH probe or local device check reported offline. */
 function jobOffline(job) {
+  if (job.type === "robocopy" && job.device_id) {
+    const dev = state.deviceStatus[job.device_id];
+    if (dev && dev.mounted === false) return true;
+  }
   return !deviceOnline(deviceOf(job));
 }
 
@@ -912,6 +946,7 @@ function renderJobs() {
 
     const card = document.createElement("div");
     card.dataset.card = "job";
+    card.dataset.selector = job.selector;
     card.className = [
       JOB_CARD_CLASS,
       "transition-colors",
@@ -1253,7 +1288,9 @@ async function requestRunAll() {
     toast("Every reachable job is already running or queued.", "error");
     return;
   }
-  const items = pending.map((selector) => ({ selectors: [selector], dry_run: dryRun }));
+  const items = state.running
+    ? pending.map((selector) => ({ selectors: [selector], dry_run: dryRun }))
+    : [{ selectors: pending, dry_run: dryRun }];
   try {
     const before = state.queue.length;
     const running = state.running;
@@ -1263,11 +1300,17 @@ async function requestRunAll() {
     });
     applyServerState(serverState);
     const dry = dryRun ? " (dry run)" : "";
-    // If a run was already going, everything queued; otherwise the first started.
+    // If a run was already going, non-conflicting jobs may have started and the rest queued.
     const added = state.queue.length - (running ? before : 0);
     const startedOne = !running && state.running;
     const parts = [];
-    if (startedOne) parts.push(`started ${bySelector.get(pending[0])?.name ?? pending[0]}`);
+    if (startedOne) {
+      parts.push(
+        pending.length === 1
+          ? `started ${bySelector.get(pending[0])?.name ?? pending[0]}`
+          : `started ${pending.length} jobs`,
+      );
+    }
     if (added > 0) parts.push(`queued ${added} job${added === 1 ? "" : "s"}`);
     const summary = parts.length ? parts.join(", ") : "nothing to run";
     toast(summary.charAt(0).toUpperCase() + summary.slice(1) + ".");
@@ -1316,18 +1359,11 @@ async function checkServers(names = null, { silent = false } = {}) {
   }
 
   try {
-    const { servers } = await api("/api/servers/check", {
+    const { servers, devices } = await api("/api/servers/check", {
       method: "POST",
       body: JSON.stringify({ names }),
     });
-    const now = new Date().toISOString();
-    servers.forEach((server) => {
-      state.serverStatus[server.name] = {
-        online: server.online,
-        reason: server.reason,
-      };
-      state.serverCheckedAt[server.name] = now;
-    });
+    applyServerProbeResults(servers, devices);
 
     const offline = servers.filter((server) => !server.online);
     if (silent) {
@@ -1359,20 +1395,19 @@ async function checkServers(names = null, { silent = false } = {}) {
   renderFiltered();
 }
 
+function applyServerProbeResults(servers, devices) {
+  const now = new Date().toISOString();
+  (servers || []).forEach((server) => {
+    state.serverStatus[server.name] = {
+      online: server.online,
+      reason: server.reason,
+    };
+    state.serverCheckedAt[server.name] = now;
+  });
+  if (devices) state.deviceStatus = devices;
+}
+
 $("#btn-check-servers").addEventListener("click", () => checkServers());
-
-/* Keep server status fresh on its own, so offline devices (and the run buttons
- * they gate) don't go stale between manual checks. Stand down while a run is on,
- * while another check is in flight, and while the tab is hidden — no point
- * probing a page nobody is looking at.
- */
-const AUTO_RECHECK_MS = 60000;
-
-setInterval(() => {
-  if (!state.loaded || state.running || checkInFlight) return;
-  if (document.hidden || !state.servers.length) return;
-  checkServers(null, { silent: true });
-}, AUTO_RECHECK_MS);
 
 /* -- live feed ---------------------------------------------------------- */
 
@@ -1390,7 +1425,21 @@ function applyEvent(event) {
     case "snapshot":
       replaceLiveJobs(event.state.jobs);
       state.queue = event.state.queue || [];
+      if (event.state.server_status) {
+        const now = new Date().toISOString();
+        Object.entries(event.state.server_status).forEach(([name, info]) => {
+          state.serverStatus[name] = { online: info.online, reason: info.reason };
+          state.serverCheckedAt[name] = now;
+        });
+      }
+      if (event.state.device_status) {
+        state.deviceStatus = event.state.device_status;
+      }
+      state.runDryRun = Boolean(event.state.dry_run);
       state.runElapsed = event.state.elapsed || "";
+      state.runStartedPerfMs = event.state.running
+        ? performance.now() - (Number(event.state.elapsed_seconds) || 0) * 1000
+        : null;
       setRunning(Boolean(event.state.running));
       if (event.state.result) {
         setRunOutcome(event.state.result.ok, event.state.result.summary);
@@ -1404,8 +1453,18 @@ function applyEvent(event) {
       renderJobs();
       break;
 
+    case "server_status_updated":
+      applyServerProbeResults(event.servers, event.devices);
+      renderServers();
+      renderFiltered();
+      break;
+
     case "run_started":
       replaceLiveJobs(event.jobs);
+      state.runDryRun = Boolean(event.dry_run);
+      state.runStartedPerfMs =
+        performance.now() - (Number(event.elapsed_seconds) || 0) * 1000;
+      state.runElapsed = formatElapsedSeconds(Number(event.elapsed_seconds) || 0);
       setRunning(true);
       pushFeed(
         `Run started — ${event.jobs.length} job(s)${event.dry_run ? " (dry run)" : ""}.`,
@@ -1422,7 +1481,12 @@ function applyEvent(event) {
     case "job_updated": {
       const previous = state.live[event.job.selector];
       state.live[event.job.selector] = event.job;
-      if (TERMINAL_STATUSES.has(event.job.status)) retireResult(event.job.selector);
+      if (TERMINAL_STATUSES.has(event.job.status)) {
+        if (previous?.status !== event.job.status) {
+          recordJobHistoryInPlace(event.job, event.at);
+        }
+        retireResult(event.job.selector);
+      }
       renderProgress();
       // Status changes alter the card's controls and styling; byte counters
       // only alter its footer text, so a full re-render is wasteful there.
@@ -1443,6 +1507,7 @@ function applyEvent(event) {
     case "run_finished":
       replaceLiveJobs(event.result.jobs);
       state.runElapsed = event.elapsed || "";
+      state.runStartedPerfMs = null;
       setRunning(false);
       setRunOutcome(event.result.ok, event.result.summary);
       renderProgress();
@@ -1452,10 +1517,12 @@ function applyEvent(event) {
       event.result.log_paths.forEach((path) =>
         pushFeed(`Failure details written to ${path}`, "warning", event.at),
       );
-      loadHistory();
+      state.historyDirty = true;
+      if ($("#view-history")?.classList.contains("is-active")) loadHistory();
       break;
 
     case "run_failed":
+      state.runStartedPerfMs = null;
       setRunning(false);
       setRunOutcome(false, event.error);
       renderJobs();
@@ -1469,12 +1536,9 @@ function applyEvent(event) {
 function updateJobCardFooter(liveJob) {
   const job = state.jobs.find((item) => item.selector === liveJob.selector);
   if (!job) return;
-  const cards = $$('#job-cards [data-card="job"]');
-  const ordered = [...state.jobs].sort(
-    (first, second) => Number(second.enabled) - Number(first.enabled),
+  const card = $(
+    `#job-cards [data-card="job"][data-selector="${CSS.escape(liveJob.selector)}"]`,
   );
-  const position = ordered.findIndex((item) => item.selector === liveJob.selector);
-  const card = cards[position];
   if (!card) return;
   card.querySelector('[data-role="footer"]').replaceWith(jobCardFooter(job));
 }
@@ -1507,16 +1571,15 @@ function connectLiveFeed() {
   });
 }
 
-/* Tick the run clock locally so elapsed time advances between events. */
-setInterval(async () => {
-  if (!state.running) return;
-  try {
-    const status = await api("/api/status");
-    state.runElapsed = status.elapsed || "";
-    $("#run-elapsed").textContent = state.runElapsed;
-  } catch {
-    /* Transient failure; the next tick retries. */
-  }
+/* Tick the run clock locally so elapsed time advances without HTTP polling. */
+setInterval(() => {
+  if (!state.running || state.runStartedPerfMs === null) return;
+  const elapsedSeconds = (performance.now() - state.runStartedPerfMs) / 1000;
+  state.runElapsed = formatElapsedSeconds(elapsedSeconds);
+  const headerElapsed = $("#run-elapsed");
+  if (headerElapsed) headerElapsed.textContent = state.runElapsed;
+  const footerElapsed = $("[data-total=elapsed]");
+  if (footerElapsed) footerElapsed.textContent = state.runElapsed;
 }, 1000);
 
 /* -- modals ------------------------------------------------------------- */
@@ -1544,7 +1607,10 @@ document.addEventListener("keydown", (event) => {
 /** Persist a whole config, then refresh everything derived from it. */
 async function persistConfig(config, successMessage, errorElement) {
   try {
-    applyConfig(await api("/api/config", { method: "PUT", body: JSON.stringify(config) }));
+    const headers = state.configVersion ? { "If-Match": state.configVersion } : {};
+    applyConfig(
+      await api("/api/config", { method: "PUT", headers, body: JSON.stringify(config) }),
+    );
     closeModal();
     toast(successMessage);
     return true;
@@ -1594,6 +1660,7 @@ function openJobModal(index) {
   $("#job-name").value = job.name ?? "";
   $("#job-type").value = job.type ?? "robocopy";
   serverSelect.value = job.server ?? state.servers[0]?.name ?? "";
+  $("#job-transport").value = job.transport ?? "";
   $("#job-source").value = job.source ?? "";
   $("#job-destination").value = job.destination ?? "";
   $("#job-mirror").checked = job.robocopy_mirror !== false;
@@ -1620,6 +1687,8 @@ function readJobModal() {
 
   if (type === "rclone") {
     job.server = $("#job-server").value;
+    const transport = $("#job-transport").value;
+    if (transport) job.transport = transport;
   } else {
     if (!$("#job-mirror").checked) job.robocopy_mirror = false;
     const level = $("#job-level").value.trim();
@@ -1733,6 +1802,7 @@ function openServerModal(index) {
   $("#server-user").value = server.user ?? "";
   $("#server-key").value = server.ssh_key_path ?? "";
   $("#server-port").value = server.port ?? 22;
+  $("#server-transport").value = server.transport ?? "sftp";
 
   openModal($("#server-modal"));
 }
@@ -1746,6 +1816,8 @@ $("#server-save").addEventListener("click", async () => {
     ssh_key_path: $("#server-key").value.trim(),
     port: Number($("#server-port").value) || 22,
   };
+  const transport = $("#server-transport").value;
+  if (transport && transport !== "sftp") server.transport = transport;
 
   if (editingServerIndex === null) {
     config.servers.push(server);
@@ -1795,6 +1867,7 @@ $("#btn-add-server").addEventListener("click", () => openServerModal(null));
 
 function applyConfig(payload) {
   state.config = payload.config;
+  state.configVersion = payload.version || null;
   state.jobs = payload.jobs;
   state.servers = payload.servers;
   // Drop probe results for servers that no longer exist.
@@ -1842,6 +1915,7 @@ function statRow(label, value, sub = "") {
 
 async function loadHistory() {
   try {
+    state.historyDirty = false;
     const [summary, history] = await Promise.all([
       api("/api/history/summary"),
       api("/api/history?limit=200"),

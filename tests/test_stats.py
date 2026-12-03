@@ -216,3 +216,64 @@ def test_explicit_entries_bypass_the_cache():
 
     assert summarize(entries=[])["totals"]["runs"] == 0
     assert summarize()["totals"]["runs"] == 1
+
+
+def test_dry_runs_are_excluded_from_summarize_totals():
+    record(name="Docs", dry_run=True, source_bytes=9999)
+    assert len(load_entries()) == 1
+    empty = summarize()
+    assert empty["totals"]["runs"] == 0
+    assert empty["jobs"] == []
+
+    record(
+        name="Docs",
+        dry_run=False,
+        source_bytes=8192,
+        stats={"checks_total": 42},
+    )
+    summary = summarize()
+    assert summary["totals"]["runs"] == 1
+    assert summary["jobs"][0]["last_source_bytes"] == 8192
+    assert summary["jobs"][0]["last_checks_total"] == 42
+
+
+def test_incremental_summarize_only_reads_appended_bytes(isolated_store, monkeypatch):
+    for index in range(20):
+        record(name=f"Job{index}")
+    first = summarize()
+    assert first["totals"]["runs"] == 20
+    old_offset = stats_module._SUMMARY_CACHE["offset"]
+    assert old_offset > 0
+
+    record(name="Job20")
+    seeks = []
+    real_open = type(stats_module.STATS_PATH).open
+
+    def spy_open(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        orig_seek = handle.seek
+
+        def tracked_seek(pos, whence=0):
+            seeks.append(pos)
+            return orig_seek(pos, whence)
+
+        handle.seek = tracked_seek
+        return handle
+
+    monkeypatch.setattr(type(stats_module.STATS_PATH), "open", spy_open)
+    second = summarize()
+
+    assert second["totals"]["runs"] == 21
+    assert old_offset in seeks
+
+
+def test_unterminated_trailing_line_does_not_advance_offset(isolated_store):
+    record(name="First")
+    assert summarize()["totals"]["runs"] == 1
+    offset_before = stats_module._SUMMARY_CACHE["offset"]
+
+    with (isolated_store / "sync-stats.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write('{"name":"Partial"')
+
+    assert summarize()["totals"]["runs"] == 1
+    assert stats_module._SUMMARY_CACHE["offset"] == offset_before

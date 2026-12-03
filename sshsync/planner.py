@@ -42,6 +42,13 @@ def paths_overlap(first, second):
     return first.startswith(second + "/") or second.startswith(first + "/")
 
 
+def job_lane(job):
+    """Return the concurrency lane key for a single job."""
+    if str(job.get("type", "")).lower() == "rclone":
+        return ("rclone", str(job.get("server", "")))
+    return ("robocopy", "")
+
+
 def build_job_lanes(jobs):
     """Group jobs into lanes that may run concurrently with one another.
 
@@ -51,15 +58,11 @@ def build_job_lanes(jobs):
     """
     lanes = {}
     for index, job in enumerate(jobs):
-        if str(job.get("type", "")).lower() == "rclone":
-            lane_key = ("rclone", str(job.get("server", "")))
-        else:
-            lane_key = ("robocopy", "")
-        lanes.setdefault(lane_key, []).append(index)
+        lanes.setdefault(job_lane(job), []).append(index)
     return lanes
 
 
-def _job_io_paths(job, servers_by_name):
+def job_io_paths(job, servers_by_name, resolve_destination=None):
     """Return the `(read, write)` local paths a job touches.
 
     A job's write path is empty when it lands on a genuinely remote machine,
@@ -68,7 +71,12 @@ def _job_io_paths(job, servers_by_name):
     read = normalize_local_path(job.get("source", ""))
 
     if str(job.get("type", "")).lower() == "robocopy":
-        return read, normalize_local_path(job.get("destination", ""))
+        dest = (
+            resolve_destination(job)
+            if resolve_destination is not None
+            else job.get("destination", "")
+        )
+        return read, normalize_local_path(dest)
 
     server = servers_by_name.get(str(job.get("server", ""))) or {}
     if is_loopback_host(server.get("host", "")):
@@ -79,7 +87,10 @@ def _job_io_paths(job, servers_by_name):
     return read, ""
 
 
-def build_job_dependencies(jobs, lanes, servers_by_name):
+_job_io_paths = job_io_paths
+
+
+def build_job_dependencies(jobs, lanes, servers_by_name, resolve_destination=None):
     """Find ordering constraints that survive splitting jobs across lanes.
 
     Some jobs feed others: a robocopy job writes a tree that a later rclone job
@@ -93,7 +104,10 @@ def build_job_dependencies(jobs, lanes, servers_by_name):
         index: lane_key for lane_key, indexes in lanes.items() for index in indexes
     }
 
-    io_paths = [_job_io_paths(job, servers_by_name) for job in jobs]
+    io_paths = [
+        job_io_paths(job, servers_by_name, resolve_destination=resolve_destination)
+        for job in jobs
+    ]
 
     dependencies = {index: set() for index in range(len(jobs))}
     for later in range(len(jobs)):

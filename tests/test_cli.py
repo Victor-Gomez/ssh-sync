@@ -123,3 +123,19 @@ def test_print_job_list_needs_no_history(config_file, monkeypatch):
 
     # A fresh install has no stats file at all; listing must still work.
     cli.print_job_list(config, config_file, Console(width=200))
+
+
+def test_run_pauses_on_error_when_interactive(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(
+        cli, "main", lambda argv=None: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    monkeypatch.setattr(cli, "_is_tty", lambda name: True)
+    monkeypatch.setattr("builtins.input", lambda msg="": prompts.append(msg) or "")
+
+    assert cli.run([]) == cli.EXIT_ERROR
+    assert prompts == ["Press Enter to exit..."]
+
+    prompts.clear()
+    assert cli.run(["--no-wait"]) == cli.EXIT_ERROR
+    assert prompts == []
