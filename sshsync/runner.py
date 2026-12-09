@@ -507,6 +507,7 @@ class SyncRunner:
     def _create_rclone_configs(self, runnable_indexes):
         """Write one temporary rclone config per server (or WebDAV root) used."""
         configs = {}
+        failed_webdav = set()
         for index in runnable_indexes:
             job = self.jobs[index]
             if str(job.get("type", "")).lower() != "rclone":
@@ -520,13 +521,27 @@ class SyncRunner:
             if server_transport(server, job) == "webdav":
                 serve_root, _ = webdav_root_and_relpath(job.get("destination", ""))
                 key = (server_name, serve_root)
-                if key in configs:
+                if key in failed_webdav or key in configs:
                     continue
                 webdav = RemoteWebDAVServer(
                     server, serve_root, port_offset=len(self._webdav_servers)
                 )
+                try:
+                    url, user, obscured = webdav.start()
+                except Exception as exc:
+                    failed_webdav.add(key)
+                    self.emit(
+                        "log",
+                        level="warning",
+                        message=(
+                            f"{exc} Falling back to SFTP for "
+                            f"'{server_name}' ({serve_root})."
+                        ),
+                    )
+                    if server_name not in configs:
+                        configs[server_name] = create_temp_rclone_config(server)
+                    continue
                 self._webdav_servers.append(webdav)
-                url, user, obscured = webdav.start()
                 self.emit(
                     "log",
                     level="info",
@@ -753,6 +768,9 @@ class SyncRunner:
         if transport == "webdav":
             serve_root, _ = webdav_root_and_relpath(job.get("destination", ""))
             rclone_cfg = rclone_configs.get((server_name, serve_root))
+            if rclone_cfg is None:
+                transport = "sftp"
+                rclone_cfg = rclone_configs.get(server_name)
         else:
             rclone_cfg = rclone_configs.get(server_name)
 

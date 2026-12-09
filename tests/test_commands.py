@@ -393,3 +393,8 @@ def test_temp_webdav_rclone_config_and_command(tmp_path, monkeypatch):
     )
     assert "syncremote:Fotos" in cmd
     assert "--no-update-dir-modtime" not in cmd
+
+
+def test_measure_latency_ms_skips_tunneled_loopback():
+    assert commands.measure_latency_ms({"host": "localhost", "port": 2222}) is None
+    assert commands.measure_latency_ms({"host": "127.0.0.1", "port": 2222}) is None

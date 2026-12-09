@@ -66,6 +66,83 @@ def no_window_flags():
     return 0
 
 
+_JOB_LOCK = threading.Lock()
+_JOB_HANDLE = None
+
+
+def _get_kill_on_close_job():
+    """Return a Windows Job Object handle with KILL_ON_JOB_CLOSE, or None."""
+    global _JOB_HANDLE
+    if os.name != "nt":
+        return None
+    with _JOB_LOCK:
+        if _JOB_HANDLE is not None:
+            return _JOB_HANDLE
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [("v", ctypes.c_uint64 * 6)]
+
+            class _BASIC(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _EXTENDED(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = _EXTENDED()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                job, 9, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if not ok:
+                k32.CloseHandle(job)
+                return None
+            _JOB_HANDLE = job
+            return _JOB_HANDLE
+        except Exception:
+            return None
+
+
+def assign_kill_on_close(process):
+    """Bind a child Popen process to the process-wide kill-on-close Job Object."""
+    handle = getattr(process, "_handle", None)
+    if handle is None or os.name != "nt":
+        return
+    job = _get_kill_on_close_job()
+    if not job:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.AssignProcessToJobObject(job, int(handle))
+    except Exception:
+        pass
+
+
 def merge_excludes(job):
     """Combine the global exclude lists with a job's own blacklists."""
     dirnames = list(GLOBAL_EXCLUDED_DIRNAMES)
@@ -316,6 +393,11 @@ def measure_latency_ms(server, samples=3, timeout_seconds=2.0):
     except ValueError:
         port = 22
 
+    # A loopback host on a non-default port is an SSH tunnel endpoint; TCP
+    # connect measures local loopback (<1 ms) rather than the remote host's RTT.
+    if host.lower() in LOOPBACK_ALIASES and port != 22:
+        return None
+
     for candidate_host in _ssh_candidate_hosts(host):
         best = None
         reached = False
@@ -532,6 +614,13 @@ def _ps_quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _find_free_local_port():
+    """Return an ephemeral unused TCP port on 127.0.0.1."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 class RemoteWebDAVServer:
     """Ephemeral `rclone serve webdav` launched on a remote host over SSH.
 
@@ -550,6 +639,7 @@ class RemoteWebDAVServer:
         self.user = secrets.token_urlsafe(12)
         self.password = secrets.token_urlsafe(18)
         self._process = None
+        self._wd_sock = None
 
     def start(self, timeout_seconds=10.0):
         """Start the remote WebDAV server and return `(url, user, obscured_pass)`."""
@@ -561,51 +651,58 @@ class RemoteWebDAVServer:
         user = str(self.server.get("user", "")).strip()
         key_file = expand_path(str(self.server.get("ssh_key_path", ""))).strip()
         ssh_port = str(self.server.get("port", 22)).strip()
-        start_port, end_port = self.port_range
+        start_port, _end_port = self.port_range
+        local_port = _find_free_local_port()
+        local_wd_port = _find_free_local_port()
+        remote_wd_port = start_port + 100
 
         ps_script = "\n".join(
             [
-                "$ErrorActionPreference = 'Stop'",
-                "$ipProps = [System.Net.NetworkInformation.IPGlobalProperties]",
-                "$used = @($ipProps::GetIPGlobalProperties().GetActiveTcpListeners() |",
-                "  ForEach-Object { $_.Port })",
-                "$port = $null",
-                f"for ($p = {start_port}; $p -le {end_port}; $p++) {{",
-                "  if ($used -notcontains $p) { $port = $p; break }",
-                "}",
-                "if (-not $port) { throw 'No free WebDAV port available' }",
+                "$ErrorActionPreference='Stop'",
+                "Add-Type @'",
+                "using System;",
+                "using System.Runtime.InteropServices;",
+                "public static class JK{",
+                '[DllImport("kernel32.dll")]static extern IntPtr CreateJobObject(IntPtr a,string n);',
+                '[DllImport("kernel32.dll")]static extern bool SetInformationJobObject(IntPtr j,int c,ref X i,int l);',
+                '[DllImport("kernel32.dll")]static extern bool AssignProcessToJobObject(IntPtr j,IntPtr p);',
+                "[StructLayout(LayoutKind.Sequential)]struct IO{public ulong a,b,c,d,e,f;}",
+                "[StructLayout(LayoutKind.Sequential)]struct B{public long a,b;public int F;public UIntPtr c,d;public int e;public UIntPtr f;public int g,h;}",
+                "[StructLayout(LayoutKind.Sequential)]struct X{public B B;public IO I;public UIntPtr a,b,c,d;}",
+                "public static IntPtr Bind(IntPtr h){",
+                "var j=CreateJobObject(IntPtr.Zero,null);if(j==IntPtr.Zero)return j;",
+                "var i=new X();i.B.F=0x2000;",
+                "SetInformationJobObject(j,9,ref i,Marshal.SizeOf(i));",
+                "AssignProcessToJobObject(j,h);return j;",
+                "}}",
+                "'@",
+                "$rc=(Get-Command rclone -EA 0).Source",
+                "if(-not $rc -or $rc -like '*\\WinGet\\Links\\*'){$p=Get-ChildItem \"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\Rclone.Rclone*\\*\\rclone.exe\" -EA 0|Select -First 1 -Expand FullName;if($p){$rc=$p}}",
+                "if(-not $rc){$rc='rclone'}",
+                "$used=@([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()|%{$_.Port})",
+                "$port=$null",
+                f"for($p={start_port};$p -le {start_port};$p++){{if($used -notcontains $p){{$port=$p;break}}}}",
+                "if(-not $port){throw 'No free WebDAV port available'}",
                 (
-                    "$proc = Start-Process rclone -ArgumentList @("
+                    "$proc=Start-Process $rc -ArgumentList @("
                     f"'serve','webdav',{_ps_quote(self.serve_root)},"
-                    "'--addr',\"0.0.0.0:$port\","
+                    "'--addr',\"127.0.0.1:$port\","
                     f"'--user',{_ps_quote(self.user)},"
                     f"'--pass',{_ps_quote(self.password)},"
-                    "'--log-level','ERROR'"
-                    ") -PassThru -NoNewWindow"
+                    "'--log-level','ERROR') -PassThru -NoNewWindow"
                 ),
-                "$deadline = (Get-Date).AddSeconds(8)",
-                "$ready = $false",
-                "while ((Get-Date) -lt $deadline) {",
-                "  if ($proc.HasExited) {",
-                '    throw "rclone exited early ($($proc.ExitCode))"',
-                "  }",
-                "  try {",
-                "    $c = [System.Net.Sockets.TcpClient]::new()",
-                "    $c.Connect('127.0.0.1', $port); $c.Close(); $ready = $true; break",
-                "  } catch { Start-Sleep -Milliseconds 100 }",
+                "try{$script:job=[JK]::Bind($proc.Handle)}catch{}",
+                "$dl=(Get-Date).AddSeconds(8);$ok=$false",
+                "while((Get-Date) -lt $dl){",
+                'if($proc.HasExited){throw "rclone exited early ($($proc.ExitCode))"}',
+                "try{$c=[Net.Sockets.TcpClient]::new();$c.Connect('127.0.0.1',$port);$c.Close();$ok=$true;break}catch{Start-Sleep -Milliseconds 100}",
                 "}",
-                "if (-not $ready) {",
-                "  if (-not $proc.HasExited) {",
-                "    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue",
-                "  }",
-                "  throw 'WebDAV server timed out waiting to listen'",
-                "}",
+                'if(-not $ok){if(-not $proc.HasExited){Stop-Process $proc.Id -Force -EA 0};throw \'WebDAV server timed out waiting to listen\'}',
+                f"$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{remote_wd_port});$l.Start()",
                 'Write-Output "WEBDAV_READY $port $($proc.Id)"',
                 "[Console]::Out.Flush()",
-                "try { [Console]::In.ReadLine() | Out-Null } catch {}",
-                "if (-not $proc.HasExited) {",
-                "  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue",
-                "}",
+                "try{$at=$l.AcceptTcpClientAsync();if($at.Wait(10000)){$c=$at.Result;$b=[byte[]]::new(1);while(-not $proc.HasExited){if($c.Client.Receive($b) -eq 0){break}};$c.Close()}}catch{}finally{try{$l.Stop()}catch{}}",
+                "if(-not $proc.HasExited){Stop-Process $proc.Id -Force -EA 0}",
             ]
         )
         encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -618,6 +715,11 @@ class RemoteWebDAVServer:
                 "-oBatchMode=yes",
                 "-oConnectTimeout=4",
                 "-oStrictHostKeyChecking=accept-new",
+                "-oExitOnForwardFailure=yes",
+                "-L",
+                f"127.0.0.1:{local_port}:127.0.0.1:{start_port}",
+                "-L",
+                f"127.0.0.1:{local_wd_port}:127.0.0.1:{remote_wd_port}",
                 f"{user}@{candidate_host}",
                 f"powershell -NoProfile -EncodedCommand {encoded}",
             ]
@@ -632,13 +734,22 @@ class RemoteWebDAVServer:
                 bufsize=1,
                 creationflags=no_window_flags(),
             )
+            assign_kill_on_close(proc)
             self._process = proc
 
             ready_line = self._read_ready_line(proc, timeout_seconds)
             if ready_line and ready_line.startswith("WEBDAV_READY "):
                 parts = ready_line.split()
                 self.port = int(parts[1])
-                self.url = f"http://{candidate_host}:{self.port}"
+                self.url = f"http://127.0.0.1:{local_port}"
+                try:
+                    self._wd_sock = socket.create_connection(
+                        ("127.0.0.1", local_wd_port), timeout=5.0
+                    )
+                except OSError as exc:
+                    self.stop()
+                    last_err = f"WebDAV watchdog connection failed: {exc}"
+                    continue
                 obscured = obscure_rclone_password(self.password)
                 return self.url, self.user, obscured
 
@@ -671,6 +782,13 @@ class RemoteWebDAVServer:
 
     def stop(self):
         """Signal the remote WebDAV server to exit and tear down SSH."""
+        sock = self._wd_sock
+        self._wd_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
         proc = self._process
         self._process = None
         if proc is None:

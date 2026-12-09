@@ -611,3 +611,55 @@ def test_per_job_transport_override_mixes_sftp_and_webdav_on_same_server(
     result = SyncRunner(CONFIG, jobs).run()
     assert result.ok
     assert started == ["D:/"]
+
+
+def test_webdav_start_failure_falls_back_to_sftp(
+    stubs, monkeypatch, tmp_path
+):
+    class FailingWebDAV:
+        def __init__(self, server, serve_root, **kwargs):
+            self.serve_root = serve_root
+
+        def start(self):
+            if self.serve_root == "D:/":
+                raise RuntimeError("No free WebDAV port available")
+            return "http://192.168.1.25:18420", "u", "obs"
+
+        def stop(self):
+            pass
+
+    webdav_cfg = tmp_path / "webdav.conf"
+    webdav_cfg.write_text("[syncremote]\n", encoding="utf-8")
+    sftp_cfg = tmp_path / "sftp.conf"
+    sftp_cfg.write_text("[syncremote]\n", encoding="utf-8")
+    monkeypatch.setattr(runner_module, "RemoteWebDAVServer", FailingWebDAV)
+    monkeypatch.setattr(
+        runner_module, "create_temp_webdav_rclone_config", lambda u, usr, p: str(webdav_cfg)
+    )
+    monkeypatch.setattr(
+        runner_module, "create_temp_rclone_config", lambda s: str(sftp_cfg)
+    )
+
+    seen_calls = []
+    orig_build = runner_module.build_job_command
+
+    def recording_build(job, rclone_config_path=None, **kwargs):
+        seen_calls.append((job["name"], rclone_config_path, kwargs.get("transport", "sftp")))
+        return orig_build(job, rclone_config_path=rclone_config_path, **kwargs)
+
+    monkeypatch.setattr(runner_module, "build_job_command", recording_build)
+
+    jobs = [
+        {**rclone("Fotos", server="NAS"), "destination": "D:/Fotos", "transport": "webdav"},
+        {**rclone("Fotos2", server="NAS"), "destination": "D:/Fotos2", "transport": "webdav"},
+        {**rclone("Docs", server="NAS"), "destination": "C:/Docs", "transport": "webdav"},
+        {**rclone("Projects", server="NAS"), "destination": "C:/Projects"},
+    ]
+    result = SyncRunner(CONFIG, jobs).run()
+    assert result.ok
+    assert [j["status"] for j in result.job_states] == ["OK", "OK", "OK", "OK"]
+    by_name = {name: (cfg, tr) for name, cfg, tr in seen_calls}
+    assert by_name["Fotos"] == (str(sftp_cfg), "sftp")
+    assert by_name["Fotos2"] == (str(sftp_cfg), "sftp")
+    assert by_name["Docs"] == (str(webdav_cfg), "webdav")
+    assert by_name["Projects"] == (str(sftp_cfg), "sftp")

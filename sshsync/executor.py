@@ -4,7 +4,7 @@ import re
 import subprocess
 import time
 
-from .commands import no_window_flags
+from .commands import assign_kill_on_close, no_window_flags
 from .utils import format_elapsed
 
 # Every job reports the same shape so the CLI table, the web UI and the stats
@@ -257,6 +257,7 @@ def stream_command(
         bufsize=1,
         creationflags=no_window_flags(),
     )
+    assign_kill_on_close(process)
 
     if on_process is not None:
         on_process(process, True)
