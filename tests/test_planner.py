@@ -44,9 +44,11 @@ def rclone(name, server, source, destination):
 
 def test_loopback_hosts_are_recognised():
     assert is_loopback_host("localhost")
+    assert is_loopback_host("localhost", 22)
     assert is_loopback_host("127.0.0.1")
     assert is_loopback_host("  ::1 ")
     assert is_loopback_host("")
+    assert not is_loopback_host("localhost", 2222)
     assert not is_loopback_host("192.168.1.10")
 
 
@@ -130,6 +132,21 @@ def test_loopback_destination_contends_like_a_local_write():
     _, dependencies = plan(jobs)
 
     assert dependencies[1] == {0}
+
+
+def test_tunneled_localhost_does_not_contend_locally():
+    # A localhost server on a non-default SSH port is a tunnel to a remote host.
+    servers = {
+        **SERVERS,
+        "Tunnel": {"name": "Tunnel", "host": "localhost", "port": 2222},
+    }
+    jobs = [
+        rclone("Remote", "Tunnel", "D:/Fotos", "D:/Fotos"),
+        rclone("Other", "NAS", "D:/Fotos/zTools", "D:/Fotos/zTools"),
+    ]
+    _, dependencies = plan(jobs, servers=servers)
+
+    assert dependencies[1] == set()
 
 
 def test_same_lane_jobs_need_no_explicit_dependency():

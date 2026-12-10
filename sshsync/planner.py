@@ -10,9 +10,20 @@ from .utils import expand_path
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
 
 
-def is_loopback_host(host):
-    """Report whether an rclone server actually writes to this machine."""
-    return str(host or "").strip().lower() in LOOPBACK_HOSTS
+def is_loopback_host(host, port=22):
+    """Report whether an rclone server actually writes to this machine.
+
+    A loopback host on a non-default SSH port (e.g. an SSH reverse tunnel)
+    targets a remote machine rather than the local filesystem.
+    """
+    if str(host or "").strip().lower() not in LOOPBACK_HOSTS:
+        return False
+    if port is None or port == "":
+        return True
+    try:
+        return int(port) == 22
+    except (TypeError, ValueError):
+        return False
 
 
 def normalize_local_path(value):
@@ -79,7 +90,7 @@ def job_io_paths(job, servers_by_name, resolve_destination=None):
         return read, normalize_local_path(dest)
 
     server = servers_by_name.get(str(job.get("server", ""))) or {}
-    if is_loopback_host(server.get("host", "")):
+    if is_loopback_host(server.get("host", ""), server.get("port", 22)):
         # An rclone job pointed at loopback lands on this filesystem, so it
         # contends with local jobs exactly like a robocopy destination.
         return read, normalize_local_path(job.get("destination", ""))
